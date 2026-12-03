@@ -246,7 +246,7 @@ describeEmbeddedPostgres("durable link preview cache", () => {
     await store.write(scope, target, { result: { preview, maxAgeMs: 60_000 }, expiresAt: 65_000 }, 5_000);
     await store.write(scope, target, { result: { preview: { ...preview, state: "open" }, maxAgeMs: 60_000 }, expiresAt: 61_000 }, 1_000);
     expect((await store.read(scope, [target])).get(url)?.result.preview?.state).toBe("merged");
-    const migration = await readFile(new URL("../../../packages/db/src/migrations/0489_real_sage.sql", import.meta.url), "utf8");
+    const migration = await readFile(new URL("../../../packages/db/src/migrations/0497_real_sage.sql", import.meta.url), "utf8");
     for (const statement of migration.split("--> statement-breakpoint")) if (statement.trim()) await context.db.execute(sql.raw(statement));
     expect((await store.read(scope, [target])).get(url)?.result.preview?.state).toBe("merged");
   });

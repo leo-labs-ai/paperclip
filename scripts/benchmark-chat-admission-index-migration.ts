@@ -16,7 +16,7 @@ import { seedGitHubReviewWait } from "../server/src/__tests__/helpers/github-rev
 const size = (name: string, fallback: number) => Number(process.env[name] ?? fallback);
 const OTHER_ACTIONS = size("OTHER_ACTIONS", 300_000), OTHER_PAYLOAD_KIB = size("OTHER_PAYLOAD_KIB", 4);
 const WAKEUPS = size("WAKEUPS", 300_000), WAKEUP_PAYLOAD_KIB = size("WAKEUP_PAYLOAD_KIB", 2);
-const migration = readFileSync(new URL("../packages/db/src/migrations/0458_chat_admission_issue_index.sql", import.meta.url), "utf8");
+const migration = readFileSync(new URL("../packages/db/src/migrations/0466_chat_admission_issue_index.sql", import.meta.url), "utf8");
 const migrationHash = createHash("sha256").update(migration).digest("hex");
 const indexName = migration.match(/IF NOT EXISTS "([a-z_]+)"/)![1]!;
 

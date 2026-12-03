@@ -552,7 +552,7 @@ async function startServerWithDatabaseTeardown(
   if ("deploymentMode" in startupConfig) assertCloudDatabaseContract(startupConfig);
   if (startupConfig.databaseUrl) {
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
-    if ("deploymentProfile" in startupConfig && startupConfig.deploymentProfile === "multi_replica") {
+    if (startupConfig.deploymentProfile === "multi_replica") {
       const coordinator = new MigrationCoordinator(migrationUrl);
       const { value, metadata } = await coordinator.withExclusiveMigrationLock(
         () => ensureMigrations(migrationUrl, "PostgreSQL"),

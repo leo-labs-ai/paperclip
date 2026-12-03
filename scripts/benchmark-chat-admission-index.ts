@@ -27,7 +27,7 @@ const size = (name: string, fallback: number) => Number(process.env[name] ?? fal
 const OTHER_ACTIONS = size("OTHER_ACTIONS", 60_000), OTHER_PAYLOAD_KIB = size("OTHER_PAYLOAD_KIB", 6);
 const ISSUES = size("ISSUES", 2_000), WAKEUPS_PER_ISSUE = size("WAKEUPS_PER_ISSUE", 20);
 const WAKEUP_PAYLOAD_KIB = size("WAKEUP_PAYLOAD_KIB", 3), RETRIES = size("RETRIES", 1_000);
-const migration = readFileSync(new URL("../packages/db/src/migrations/0458_chat_admission_issue_index.sql", import.meta.url), "utf8");
+const migration = readFileSync(new URL("../packages/db/src/migrations/0466_chat_admission_issue_index.sql", import.meta.url), "utf8");
 const indexStatements = migration.split("--> statement-breakpoint").map(statement => statement.trim()).filter(Boolean);
 const indexNames = indexStatements.map(statement => statement.match(/IF NOT EXISTS "([a-z_]+)"/)![1]!);
 const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" }).trim();

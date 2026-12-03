@@ -27,7 +27,7 @@ const size = (name: string, fallback: number) => Number(process.env[name] ?? fal
 const LEASES = size("LEASES", 100_000), STAMPED_PERCENT = size("STAMPED_PERCENT", 30);
 const METADATA_KIB = size("METADATA_KIB", 4), OTHER_COMPANY_LEASES = size("OTHER_COMPANY_LEASES", 20_000);
 const migration = readFileSync(process.env.INDEX_SQL_FILE ?? new URL(
-  "../packages/db/src/migrations/0459_environment_lease_backup_scope_index.sql", import.meta.url), "utf8");
+  "../packages/db/src/migrations/0467_environment_lease_backup_scope_index.sql", import.meta.url), "utf8");
 const indexStatements = migration.split("--> statement-breakpoint").map(statement => statement.trim()).filter(Boolean);
 const indexNames = indexStatements.map(statement => statement.match(/IF NOT EXISTS "([a-z_]+)"/)![1]!);
 

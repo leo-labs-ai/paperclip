@@ -207,7 +207,6 @@ describe("AgentMail durable email pipeline", () => {
 
   it("can replay the additive email migration without losing existing data", async () => {
     const migrations = [
-      "../../../packages/db/src/migrations/0272_light_kate_bishop.sql",
       "../../../packages/db/src/migrations/0279_light_kate_bishop.sql",
     ];
     for (const migrationPath of migrations) {

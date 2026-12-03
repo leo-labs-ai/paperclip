@@ -20,7 +20,7 @@ const diagnosticDense = process.argv.includes("--diagnostic-dense");
 const fixtureFilter = process.argv.find(arg => arg.startsWith("--fixture="))?.slice(10);
 assert.ok(fixtureFilter === undefined || ["small", "dense", "sparse"].includes(fixtureFilter), "--fixture must be small, dense or sparse");
 const verifyMigration = process.argv.includes("--verify-migration");
-const migrationName = "0395_tranquil_firestar.sql";
+const migrationName = "0403_tranquil_firestar.sql";
 const indexName = "activity_log_company_user_issue_actor_idx";
 const migrationSql = await fs.readFile(repositoryPath(`packages/db/src/migrations/${migrationName}`), "utf8");
 const migrationHash = createHash("sha256").update(migrationSql).digest("hex");

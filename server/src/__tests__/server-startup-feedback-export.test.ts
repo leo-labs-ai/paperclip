@@ -745,6 +745,35 @@ describe("startServer feedback export wiring", () => {
   });
 
 
+  it("does not inspect or repair the managed journal before obtaining the required migration lock", async () => {
+    const realConfig = await vi.importActual<typeof import("../config.js")>("../config.js");
+    const db = await import("@paperclipai/db");
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-token");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "12345678901234567890123456789012");
+    vi.stubEnv("DATABASE_URL", buildTestConfig().databaseUrl);
+    vi.stubEnv("PAPERCLIP_DEPLOYMENT_PROFILE", "multi_replica");
+    vi.stubEnv("DATABASE_MIGRATION_URL", undefined);
+    const lock = vi.spyOn(db.MigrationCoordinator.prototype, "withExclusiveMigrationLock")
+      .mockRejectedValueOnce(new Error("migration lock unavailable"));
+    try {
+      cloudRuntimeStartupMocks.bootstrap.mockImplementationOnce(realConfig.loadCloudBootstrapConfig);
+      await expect(startServer()).rejects.toThrow(/requires a direct PostgreSQL DATABASE_MIGRATION_URL/);
+      expect(lock).not.toHaveBeenCalled();
+      vi.stubEnv("DATABASE_MIGRATION_URL", "postgres://direct.example.test/runtime");
+      vi.stubEnv("DATABASE_MIGRATION_SESSION_CAPABLE", "true");
+      cloudRuntimeStartupMocks.bootstrap.mockImplementationOnce(realConfig.loadCloudBootstrapConfig);
+      await expect(startServer()).rejects.toThrow("migration lock unavailable");
+      expect(lock).toHaveBeenCalledOnce();
+      expect(db.inspectMigrations).not.toHaveBeenCalled();
+      expect(db.reconcilePendingMigrationHistory).not.toHaveBeenCalled();
+      expect(db.applyPendingMigrations).not.toHaveBeenCalled();
+      expect(createDbMock).not.toHaveBeenCalled();
+    } finally {
+      lock.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("refuses invalid cloud bootstrap prerequisites before signing, DB creation, or HTTP setup", async () => {
     const realConfig = await vi.importActual<typeof import("../config.js")>("../config.js");
     const originalHome = process.env.PAPERCLIP_HOME;

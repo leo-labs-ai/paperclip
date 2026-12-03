@@ -551,6 +551,12 @@ function chatShardWorkers(index, count) {
   }));
 }
 
+function selectNativeRunnerSuites(shardIndex, shardCount) {
+  return shardCount > 1
+    ? selectGeneralServerShard(nativeRunnerSuites, shardIndex, shardCount, generalServerShardDurations)
+    : nativeRunnerSuites;
+}
+
 async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCount = null, additionalExcludedSuites = []) {
   if (groupName === generalChatGroupName) {
     // Each invocation gets its own temporary home and embedded PostgreSQL.
@@ -567,9 +573,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
   }
   if (groupName === generalServerNativeRunnerGroupName) {
     // Release verification on master runs this group in sharded Runner jobs.
-    const suites = shardCount !== null && shardCount > 1
-      ? selectGeneralServerShard(nativeRunnerSuites, shardIndex, shardCount, generalServerShardDurations)
-      : nativeRunnerSuites;
+    const suites = selectNativeRunnerSuites(shardIndex, shardCount);
     if (suites.length === 0) {
       console.log(`\n[test:run] native runner vertical-slice suite shard ${shardIndex + 1}/${shardCount}: 0 suites; skipping`);
       return;
@@ -750,7 +754,7 @@ if (options.dryRun) {
           defaultChatShards
             ? generalServerTestFiles.filter(file => file !== chatSuite)
             : options.mode === generalModeName && options.group === generalServerNativeRunnerGroupName
-            ? nativeRunnerSuites
+            ? selectNativeRunnerSuites(options.shardIndex, options.shardCount)
             : options.mode === generalModeName &&
                 generalServerGroups.includes(options.group) &&
                 options.shardCount !== null

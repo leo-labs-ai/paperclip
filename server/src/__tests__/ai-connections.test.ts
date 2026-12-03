@@ -2277,7 +2277,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       const transactionalService = aiConnectionService(tx as unknown as Db);
       const before = await transactionalService.list(orderedCompanyId, userId);
       expect(before.map(({ id, grantId }) => ({ id, grantId }))).toEqual(expected);
-      const migration = await readFile(new URL("../../../packages/db/src/migrations/0276_hard_mandroid.sql", import.meta.url), "utf8");
+      const migration = await readFile(new URL("../../../packages/db/src/migrations/0283_hard_mandroid.sql", import.meta.url), "utf8");
       for (const statement of migration.split("--> statement-breakpoint").filter(value => value.trim())) await tx.execute(sql.raw(statement));
       expect(await transactionalService.list(orderedCompanyId, userId)).toEqual(before);
     });

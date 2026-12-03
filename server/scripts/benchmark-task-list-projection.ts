@@ -20,7 +20,7 @@ const baselineRef = arg("baseline-ref");
 assert.ok(baselineRef, "Pass a pinned pre-fix --baseline-ref");
 const baselineRevision = git(["rev-parse", `${baselineRef}^{commit}`]).trim();
 const modulePaths = ["server/src/services/issues.ts", "server/src/services/slack-conversation-state.ts"];
-const proofPaths = [...modulePaths, "server/src/services/authorization.ts", "server/scripts/benchmark-task-list-projection.ts", "server/src/__tests__/helpers/task-list-projection-fixture.ts", "packages/db/src/schema/activity_log.ts", "packages/db/src/client.ts", "packages/db/src/migrations/0414_closed_edwin_jarvis.sql"];
+const proofPaths = [...modulePaths, "server/src/services/authorization.ts", "server/scripts/benchmark-task-list-projection.ts", "server/src/__tests__/helpers/task-list-projection-fixture.ts", "packages/db/src/schema/activity_log.ts", "packages/db/src/client.ts", "packages/db/src/migrations/0422_closed_edwin_jarvis.sql"];
 const changedDependencies = git(["diff", "--name-only", baselineRevision, "--", "server/src/services", "packages/db/src", "packages/shared/src"]).trim().split("\n").filter(Boolean);
 const indexOnly = Boolean(arg("treatment-db-name") || arg("validate-report"))
   || (process.argv.includes("--seed-only") && process.argv.includes("--pre-index"));
@@ -85,7 +85,7 @@ treatmentUrl.pathname = `/${treatmentDatabaseName}`;
 const treatmentDb = treatmentDatabaseName === databaseName ? db : createDb(treatmentUrl.href, { maxConnections: 1 });
 if (process.argv.includes("--pre-index")) {
   assert.ok(process.argv.includes("--seed-only") && !process.argv.includes("--reuse") && !arg("treatment-db-name"), "Pre-index restoration is only for a new seed-only fixture");
-  const migration = await fs.readFile(path.join(root, "packages/db/src/migrations/0414_closed_edwin_jarvis.sql"));
+  const migration = await fs.readFile(path.join(root, "packages/db/src/migrations/0422_closed_edwin_jarvis.sql"));
   const hash = createHash("sha256").update(migration).digest("hex");
   await db.$client.unsafe("drop index activity_log_company_entity_created_idx");
   const removed = await db.$client.unsafe("delete from drizzle.__drizzle_migrations where hash=$1 returning id", [hash]);

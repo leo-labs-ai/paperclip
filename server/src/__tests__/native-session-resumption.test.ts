@@ -1675,7 +1675,7 @@ describe("goal-less native task-session publication", () => {
       if (mode === "migrated") {
         // Migration 0443 clears the stored per_turn creation default between
         // turns. The saved task session and its provider history must survive.
-        const migration = await readFile(new URL("../../../packages/db/src/migrations/0443_native_warm_follow_up_default.sql", import.meta.url), "utf8");
+        const migration = await readFile(new URL("../../../packages/db/src/migrations/0451_native_warm_follow_up_default.sql", import.meta.url), "utf8");
         await db.execute(sql.raw(migration));
         const [migratedAgent] = await db.select().from(agents).where(eq(agents.id, agentId));
         expect(migratedAgent.adapterConfig).not.toHaveProperty("lifecycleMode");

@@ -57,6 +57,9 @@ beforeEach(() => {
   vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-token");
   vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", undefined);
   vi.stubEnv("DATABASE_MIGRATION_URL", undefined);
+  vi.stubEnv("PAPERCLIP_DEPLOYMENT_PROFILE", undefined);
+  vi.stubEnv("DATABASE_MIGRATION_SESSION_CAPABLE", undefined);
+  vi.stubEnv("PAPERCLIP_MIGRATION_LOCK_TIMEOUT_MS", undefined);
   vi.stubEnv("PAPERCLIP_DEPLOYMENT_MODE", undefined);
   vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", undefined);
   vi.stubEnv("PAPERCLIP_AUTH_BASE_URL_MODE", undefined);
@@ -133,6 +136,17 @@ describe("Cloud configuration file boundary", () => {
     expect(() => loadCloudBootstrapConfig()).toThrow("DATABASE_MIGRATION_URL must use PostgreSQL");
   });
 
+  it("requires a session-capable migration connection before multi-replica Cloud bootstrap", () => {
+    vi.stubEnv("DATABASE_URL", "postgres://pool.example.test/runtime");
+    vi.stubEnv("PAPERCLIP_DEPLOYMENT_PROFILE", "multi_replica");
+    expect(() => loadCloudBootstrapConfig()).toThrow(/requires a direct PostgreSQL DATABASE_MIGRATION_URL/);
+    vi.stubEnv("DATABASE_MIGRATION_URL", "postgres://direct.example.test/runtime");
+    expect(() => loadCloudBootstrapConfig()).toThrow(/requires DATABASE_MIGRATION_SESSION_CAPABLE=true/);
+    vi.stubEnv("DATABASE_MIGRATION_SESSION_CAPABLE", "true");
+    vi.stubEnv("PAPERCLIP_MIGRATION_LOCK_TIMEOUT_MS", "4500");
+    expect(loadCloudBootstrapConfig()).toMatchObject({ deploymentProfile: "multi_replica", migrationLockTimeoutMs: 4500 });
+  });
+
   it("preserves local config file behavior without managed signals", () => {
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", undefined);
     fs.writeFileSync(configPath, JSON.stringify(legacyConfig()));
@@ -188,6 +202,8 @@ describePostgres("Cloud runtime configuration in PostgreSQL", () => {
       databaseMode: "postgres",
       databaseUrl: database.connectionString,
       databaseMigrationUrl: process.env.DATABASE_MIGRATION_URL,
+      deploymentProfile: "single_replica",
+      migrationLockTimeoutMs: 600_000,
     });
     await initializeCloudRuntimeConfig(first);
     expect(loadConfig()).toMatchObject({ deploymentMode: "authenticated", host: "0.0.0.0", port: 3210 });

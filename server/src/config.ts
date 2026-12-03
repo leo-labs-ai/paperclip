@@ -428,18 +428,9 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       ? workspaceReaperCooldownDaysRaw
       : 7;
 
-  const databaseEnvironment = resolveDatabaseEnvironment();
-  const databaseUrl = resolveDefinedDatabaseUrl(databaseEnvironment, "DATABASE_URL") ?? fileDbUrl;
-  const databaseMigrationUrl = resolveDefinedDatabaseUrl(
-    databaseEnvironment,
-    "DATABASE_MIGRATION_URL",
-  );
-  const migrationConfig = resolveMigrationConfig(
-    databaseEnvironment,
-    databaseUrl,
-    databaseMigrationUrl,
-  );
-  const { deploymentProfile, lockTimeoutMs: migrationLockTimeoutMs } = migrationConfig;
+  const { databaseUrl, databaseMigrationUrl, deploymentProfile, migrationLockTimeoutMs } = isCloudManagedInstance()
+    ? loadCloudBootstrapConfig()
+    : loadLocalDatabaseConfig(fileDbUrl);
   // The terminal-workspace reaper removes regenerable files (installed
   // dependencies, build output, tool caches) from a terminal workspace this
   // many hours after its issue tree becomes terminal. The worktree and every
@@ -591,7 +582,17 @@ export type CloudBootstrapConfig = {
   databaseMode: "postgres";
   databaseUrl: string;
   databaseMigrationUrl: string | undefined;
+  deploymentProfile: DeploymentProfile;
+  migrationLockTimeoutMs: number;
 };
+
+function loadLocalDatabaseConfig(fileDbUrl: string | undefined) {
+  const env = resolveDatabaseEnvironment();
+  const databaseUrl = resolveDefinedDatabaseUrl(env, "DATABASE_URL") ?? fileDbUrl;
+  const databaseMigrationUrl = resolveDefinedDatabaseUrl(env, "DATABASE_MIGRATION_URL");
+  const { deploymentProfile, lockTimeoutMs } = resolveMigrationConfig(env, databaseUrl, databaseMigrationUrl);
+  return { databaseUrl, databaseMigrationUrl, deploymentProfile, migrationLockTimeoutMs: lockTimeoutMs };
+}
 
 export function loadCloudBootstrapConfig(): CloudBootstrapConfig {
   if (!isCloudManagedInstance()) throw new Error("Cloud bootstrap configuration requires a managed instance");
@@ -605,5 +606,6 @@ export function loadCloudBootstrapConfig(): CloudBootstrapConfig {
     if (!["postgres:", "postgresql:"].includes(parsed.protocol)) throw new Error(`Cloud bootstrap ${name} must use PostgreSQL`);
   }
   validateManagedCloudBootstrapPrerequisites({ databaseUrl: url }, process.env);
-  return { databaseMode: "postgres", databaseUrl: url, databaseMigrationUrl: migrationUrl };
+  const { deploymentProfile, lockTimeoutMs } = resolveMigrationConfig(process.env, url, migrationUrl);
+  return { databaseMode: "postgres", databaseUrl: url, databaseMigrationUrl: migrationUrl, deploymentProfile, migrationLockTimeoutMs: lockTimeoutMs };
 }
