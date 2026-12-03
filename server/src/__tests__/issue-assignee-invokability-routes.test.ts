@@ -39,6 +39,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async () => null),
   getActiveRunForAgent: vi.fn(async () => null),
+  getQueuedAssignmentRunForIssue: vi.fn(async () => null),
   cancelRun: vi.fn(async () => null),
 }));
 
@@ -181,6 +182,21 @@ function stubDb(): any {
     query[method] = () => query;
   }
   query.from = (table: Parameters<typeof getTableName>[0]) => {
+    const name = getTableName(table);
+    if (name === "issues" || name === "agents") {
+    const rows = async () => name === "issues"
+      ? [await mockIssueService.getById()].filter(Boolean)
+      : Object.entries(agentStatusById).map(([id, status]) => ({ id, status, companyId: "company-1", permissions: null }));
+    const result = {
+      where: () => result,
+      orderBy: () => result,
+      limit: () => result,
+      for: () => result,
+      then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+        rows().then(resolve, reject),
+    };
+    return result;
+    }
     heartbeatRunQuery = getTableName(table) === "heartbeat_runs";
     scopeMatched = false;
     return query;
@@ -315,7 +331,7 @@ describe("issue assignee invokability guard", () => {
       .patch(`/api/issues/${existing.id}`)
       .send({ assigneeAgentId: IDLE_AGENT_ID });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalled();
   });
 
@@ -347,7 +363,7 @@ describe("issue assignee invokability guard", () => {
       .patch(`/api/issues/${existing.id}`)
       .send({ assigneeAgentId: PAUSED_AGENT_ID });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalled();
   });
 });

@@ -1,3 +1,4 @@
+import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
@@ -74,6 +75,7 @@ export interface LogActivityInput {
   issueId?: string | null;
   details?: Record<string, unknown> | null;
   responsibleUserIdOverride?: string | null;
+  authorization?: { action: string; operation: string; reason: string };
 }
 
 
@@ -168,10 +170,11 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
-export async function persistActivity(db: Db, input: LogActivityInput) {
-  const redactedDetails = await redactActivityDetails(db, input.details ?? null);
+export async function persistActivity(db: Db, input: LogActivityInput, receipt?: { id: string }) {
+  const redactedDetails = await redactActivityDetails(db, input.authorization ? { ...input.details, permissionDecision: input.authorization, ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}) } : input.details ?? null);
   const responsibleUserId = await resolveResponsibleUserIdForActivity(db, input);
   const values = {
+    ...(receipt ? { id: receipt.id } : {}),
     companyId: input.companyId,
     actorType: input.actorType,
     actorId: input.actorId,
@@ -187,6 +190,8 @@ export async function persistActivity(db: Db, input: LogActivityInput) {
   const insertActivity = async (executor: Db) => {
     if (input.entityType === "issue") {
       await notifyDeliveryWork(executor, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+      if (input.runId && input.action === "issue.updated" && ["done", "cancelled"].includes(String(input.details?.status)))
+        await notifyActiveRunSilence(executor, { companyId: input.companyId, runId: input.runId });
     }
     const [row] = await executor.insert(activityLog).values(values).returning({ id: activityLog.id });
     return row;

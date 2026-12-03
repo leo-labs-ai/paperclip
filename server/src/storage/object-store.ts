@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { Readable, Transform } from "node:stream";
+import { pipeline, Readable, Transform } from "node:stream";
 import { and, eq } from "drizzle-orm";
 import {
   durableObjects,
@@ -41,6 +41,7 @@ export interface ObjectStorePutInput {
   objectKey: string;
   contentType: string;
   body: Buffer | Readable;
+  signal?: AbortSignal;
   contentLength: number;
   sha256: string;
 }
@@ -81,15 +82,16 @@ function createIntegrityStream(
         .finally(() => callback(new Error("Durable object integrity check failed")));
     },
   });
-  return source.pipe(verifier);
+  pipeline(source, verifier, () => {});
+  return verifier;
 }
 
 export interface ObjectStore {
   shared: boolean;
   put(input: ObjectStorePutInput): Promise<DurableObjectMetadata>;
   find(objectKey: string): Promise<DurableObjectMetadata | null>;
-  get(metadata: DurableObjectMetadata): Promise<Readable>;
-  delete(metadata: DurableObjectMetadata): Promise<void>;
+  get(metadata: DurableObjectMetadata, signal?: AbortSignal): Promise<Readable>;
+  delete(metadata: DurableObjectMetadata, options?: { signal?: AbortSignal; allVersions?: boolean }): Promise<void>;
 }
 
 export function createObjectStore(deps: {
@@ -115,7 +117,9 @@ export function createObjectStore(deps: {
           contentLength: input.contentLength,
           checksumSha256,
           ifNoneMatch: true,
+          signal: input.signal,
         });
+        if (!upload) throw new Error("Durable storage provider did not return an upload receipt");
       } catch (error) {
         const status = typeof error === "object" && error !== null && "status" in error
           ? (error as { status?: unknown }).status
@@ -131,6 +135,7 @@ export function createObjectStore(deps: {
         const head = await deps.provider.headObject({
           objectKey: input.objectKey,
           version: existing?.version ?? undefined,
+          signal: input.signal,
         });
         if (
           !head.exists ||
@@ -180,6 +185,7 @@ export function createObjectStore(deps: {
         head = await deps.provider.headObject({
           objectKey: input.objectKey,
           version: upload.version,
+          signal: input.signal,
         });
         if (!head.exists || head.contentLength !== input.contentLength) {
           throw new Error("Durable object verification failed: length mismatch");
@@ -214,7 +220,7 @@ export function createObjectStore(deps: {
       return deps.metadata.find(deps.provider.backendId, objectKey);
     },
 
-    async get(metadata: DurableObjectMetadata): Promise<Readable> {
+    async get(metadata: DurableObjectMetadata, signal?: AbortSignal): Promise<Readable> {
       if (metadata.backendId !== deps.provider.backendId) {
         throw new Error("Durable object belongs to a different storage backend");
       }
@@ -224,6 +230,7 @@ export function createObjectStore(deps: {
       const result = await deps.provider.getObject({
         objectKey: metadata.objectKey,
         version: metadata.version ?? undefined,
+        signal,
       });
       return createIntegrityStream(
         result.stream,
@@ -232,14 +239,15 @@ export function createObjectStore(deps: {
       );
     },
 
-    async delete(metadata: DurableObjectMetadata): Promise<void> {
+    async delete(metadata: DurableObjectMetadata, options): Promise<void> {
       if (metadata.backendId !== deps.provider.backendId) {
         throw new Error("Durable object belongs to a different storage backend");
       }
-      if (metadata.status === "deleted") return;
+      if (metadata.status === "deleted" && !options?.allVersions) return;
       await deps.provider.deleteObject({
         objectKey: metadata.objectKey,
         version: metadata.version ?? undefined,
+        ...options,
       });
       await deps.metadata.markDeleted(metadata.id);
     },

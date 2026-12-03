@@ -1,15 +1,24 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import net from "node:net";
-import { drizzle as drizzlePg } from "drizzle-orm/postgres-js";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
 import { installDatabaseWorkSignals } from "./work-signals.js";
+import { installDatabaseResponseCapture } from "./response-capture.js";
+import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
+import { drizzleWithLazyTransactionQueries } from "./lazy-transaction-queries.js";
 import * as schema from "./schema/index.js";
 
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
 const DRIZZLE_MIGRATIONS_TABLE = "__drizzle_migrations";
 const MIGRATIONS_JOURNAL_JSON = fileURLToPath(new URL("./migrations/meta/_journal.json", import.meta.url));
+const PROJECT_ENVIRONMENT_OVERLAP = {
+  dropFile: "0474_drop_project_environment.sql",
+  dropSha256: "07ca1c666c6471fdb9ce7a0a5fb31bf1a074138466fa8daae50b53199b8e0d7c",
+  repairFile: "0475_fair_human_torch.sql",
+  repairSha256: "50ce0eb2567570b098bea1de92fe6a220d139e4ba83438195fbbad1be51e31a1",
+} as const;
 
 function createUtilitySql(url: string) {
   return postgres(url, { max: 1, onnotice: () => {} });
@@ -73,19 +82,26 @@ function registerClient(key: string, client: RegisteredPostgresClient): void {
  * client that outlives the cluster it points at can crash the process (a
  * reserved connection's deferred write firing after the socket is gone).
  * Swallows individual `end()` errors so one bad client cannot block the rest.
+ * An owned database on a shared test host must select database scope instead;
+ * its teardown cannot close another fixture's clients on that host.
  */
-export async function closeRegisteredClients(url: string): Promise<void> {
-  const key = hostPortKey(url);
+export async function closeRegisteredClients(url: string, options?: { scope: "database" }): Promise<void> {
+  const key = hostPortKeyOrNull(url);
+  if (key === null) return;
+  const database = options?.scope === "database" ? decodeURIComponent(new URL(url).pathname.slice(1)) : undefined;
+  if (database === "") throw new Error("Database-scoped teardown requires an explicit database name");
   const refs = clientsByHostPort.get(key);
   if (!refs) return;
 
-  clientsByHostPort.delete(key);
   const clients: RegisteredPostgresClient[] = [];
   for (const ref of refs) {
-    clientFinalizer.unregister(ref);
     const client = ref.deref();
+    if (client && database !== undefined && client.options.database !== database) continue;
+    refs.delete(ref);
+    clientFinalizer.unregister(ref);
     if (client) clients.push(client);
   }
+  if (refs.size === 0) clientsByHostPort.delete(key);
 
   await Promise.all(clients.map((client) => client.end({ timeout: 1 }).catch(() => {})));
 }
@@ -216,13 +232,6 @@ function parseNonNegativeIntEnv(value: string | undefined, fallback: number): nu
 }
 
 export interface DatabaseClientOptions {
-  /**
-   * postgres.js `prepare`. Set false when connecting through a
-   * transaction-mode pooler (pgbouncer / Neon `-pooler` endpoints /
-   * Supabase Supavisor transaction ports) so the client does not rely on
-   * session-scoped prepared statements. Defaults to the driver default
-   * (enabled), preserving existing behavior on direct connections.
-   */
   prepare?: boolean;
   /** postgres.js `max` — connection pool size (driver default: 10). */
   maxConnections?: number;
@@ -251,6 +260,8 @@ export interface DatabaseClientOptions {
    * `postgres.js`).
    */
   applicationName?: string;
+  dedicatedConnectionMax?: number;
+  dedicatedConnectionWaitMs?: number;
 }
 
 /**
@@ -350,6 +361,10 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   const derivedSocketTimeoutMs =
     options.statementTimeoutMs > 0 ? options.statementTimeoutMs + DB_SOCKET_TIMEOUT_MARGIN_MS : DEFAULT_DB_SOCKET_TIMEOUT_MS;
   options.socketTimeoutMs = parseNonNegativeIntEnv(env.PAPERCLIP_DB_SOCKET_TIMEOUT_MS, derivedSocketTimeoutMs);
+  const dedicatedConnectionMax = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_MAX");
+  if (dedicatedConnectionMax !== undefined) options.dedicatedConnectionMax = dedicatedConnectionMax;
+  const dedicatedConnectionWaitMs = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_WAIT_MS");
+  if (dedicatedConnectionWaitMs !== undefined) options.dedicatedConnectionWaitMs = dedicatedConnectionWaitMs;
   return options;
 }
 
@@ -582,14 +597,226 @@ export function postgresJsOptions(options: DatabaseClientOptions, url?: string):
 // A long advisory-lock transaction must not borrow the normal pool that its
 // work needs for progress writes. Keep connection configuration private to the
 // originating Db lifetime; callers receive neither URLs nor credentials.
-const dedicatedDbFactories = new WeakMap<object, () => Db>();
+const ownedDatabaseListenerFactories = new WeakMap<object, () => Db>();
 
-export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>): Promise<T> {
-  const factory = dedicatedDbFactories.get(db);
-  if (!factory) throw new Error("dedicated_connection_requires_create_db");
-  const dedicated = factory();
-  try { return await action(dedicated); }
-  finally { await dedicated.$client.end({ timeout: 1 }); }
+export const DEDICATED_CONNECTION_IDLE_MAX = 4;
+export const DEFAULT_DEDICATED_CONNECTION_MAX = 24;
+export const DEFAULT_DEDICATED_CONNECTION_WAIT_MS = 30_000;
+
+type DedicatedConnectionWaiter = { grant(): void; timer: ReturnType<typeof setTimeout> };
+type DedicatedConnectionSet = {
+  create(): Db;
+  idle: Db[];
+  ended: WeakSet<Db>;
+  closed: boolean;
+  limit: number;
+  waitMs: number;
+  inUse: number;
+  waiters: DedicatedConnectionWaiter[];
+  stats: DedicatedDbConnectionStats;
+};
+export type DedicatedDbConnectionStats = { limit: number; inUse: number; peakInUse: number; waiting: number;
+  queued: number; overLimit: number; nestedOverLimit: number };
+const dedicatedConnectionSets = new WeakMap<object, DedicatedConnectionSet>();
+type DedicatedConnectionHold = { set: DedicatedConnectionSet; active: boolean };
+const heldDedicatedConnections = new AsyncLocalStorage<readonly DedicatedConnectionHold[]>();
+type OpenTransaction = { active: boolean; afterCommit: Array<() => void> };
+const openTransactions = new AsyncLocalStorage<OpenTransaction>();
+
+function dedicatedConnectionSet(create: DedicatedConnectionSet["create"], resolved: DatabaseClientOptions): DedicatedConnectionSet {
+  const limit = resolved.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
+  return { create, idle: [], ended: new WeakSet(), closed: false, limit, inUse: 0, waiters: [],
+    waitMs: resolved.dedicatedConnectionWaitMs ?? DEFAULT_DEDICATED_CONNECTION_WAIT_MS,
+    stats: { limit, inUse: 0, peakInUse: 0, waiting: 0, queued: 0, overLimit: 0, nestedOverLimit: 0 } };
+}
+
+function takeDedicatedSlot(set: DedicatedConnectionSet) {
+  set.inUse++;
+  set.stats.inUse = set.inUse;
+  set.stats.peakInUse = Math.max(set.stats.peakInUse, set.inUse);
+}
+
+function releaseDedicatedSlot(set: DedicatedConnectionSet) {
+  set.inUse--;
+  set.stats.inUse = set.inUse;
+  while (set.waiters.length && set.inUse < set.limit) set.waiters.shift()!.grant();
+  set.stats.waiting = set.waiters.length;
+}
+
+function holdsLiveDedicatedOrTransaction(set: DedicatedConnectionSet): boolean {
+  return Boolean(heldDedicatedConnections.getStore()?.some(hold => hold.active && hold.set === set)
+    || openTransactions.getStore()?.active);
+}
+
+async function admitDedicatedConnection(set: DedicatedConnectionSet, nested: boolean): Promise<void> {
+  if (nested || (set.inUse < set.limit && set.waiters.length === 0)) {
+    if (nested && set.inUse >= set.limit) set.stats.nestedOverLimit++;
+    takeDedicatedSlot(set);
+    return;
+  }
+  set.stats.queued++;
+  await new Promise<void>(resolve => {
+    const waiter: DedicatedConnectionWaiter = {
+      grant: () => { clearTimeout(waiter.timer); takeDedicatedSlot(set); resolve(); },
+      timer: setTimeout(() => {
+        const index = set.waiters.indexOf(waiter);
+        if (index < 0) return;
+        set.waiters.splice(index, 1);
+        set.stats.waiting = set.waiters.length;
+        set.stats.overLimit++;
+        takeDedicatedSlot(set);
+        resolve();
+      }, set.waitMs),
+    };
+    set.waiters.push(waiter);
+    set.stats.waiting = set.waiters.length;
+  });
+}
+
+export function afterTransactionCommit(callback: () => void): void {
+  const open = openTransactions.getStore();
+  if (open?.active) open.afterCommit.push(callback);
+  else runAfterCommitCallback(callback);
+}
+
+function runAfterCommitCallback(callback: () => void) {
+  try { callback(); } catch (error) { void error; }
+}
+
+type TransactionRunner = { transaction: (...args: unknown[]) => Promise<unknown> };
+
+function runInOpenTransaction(
+  transaction: (...args: unknown[]) => Promise<unknown>,
+  fn: (tx: unknown) => Promise<unknown>,
+  rest: unknown[],
+  settle: (open: OpenTransaction) => void,
+) {
+  const open: OpenTransaction = { active: true, afterCommit: [] };
+  return transaction(async (tx: unknown) => {
+    bufferSavepointCallbacks(tx);
+    try { return await openTransactions.run(open, () => fn(tx)); }
+    finally { open.active = false; }
+  }, ...rest).then((result) => {
+    settle(open);
+    return result;
+  });
+}
+
+function bufferSavepointCallbacks(tx: unknown) {
+  const runner = tx as TransactionRunner;
+  if (typeof runner?.transaction !== "function") return;
+  const savepoint = runner.transaction.bind(runner);
+  runner.transaction = (fn, ...rest) => {
+    const parent = openTransactions.getStore();
+    return runInOpenTransaction(savepoint, fn as (tx: unknown) => Promise<unknown>, rest, (open) => {
+      if (parent?.active) parent.afterCommit.push(...open.afterCommit);
+      else for (const callback of open.afterCommit) runAfterCommitCallback(callback);
+    });
+  };
+}
+
+function markOpenTransactions(db: Db) {
+  const transaction = db.transaction.bind(db) as (...args: unknown[]) => Promise<unknown>;
+  db.transaction = ((fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) =>
+    runInOpenTransaction(transaction, fn, rest, (open) => {
+      for (const callback of open.afterCommit) runAfterCommitCallback(callback);
+    })) as Db["transaction"];
+}
+
+export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
+export const PRIVATE_POOL_MAX_CONNECTIONS = {
+  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2,
+} as const;
+export const DATABASE_LISTENER_CONNECTIONS = 2;
+
+export function databaseConnectionBudget(options: DatabaseClientOptions = {}) {
+  const main = options.maxConnections ?? DRIVER_DEFAULT_POOL_MAX_CONNECTIONS;
+  const privatePools = Object.values(PRIVATE_POOL_MAX_CONNECTIONS).reduce((sum, value) => sum + value, 0);
+  const dedicatedLimit = options.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
+  const dedicated = 2 * dedicatedLimit + DEDICATED_CONNECTION_IDLE_MAX;
+  return { main, privatePools, listeners: DATABASE_LISTENER_CONNECTIONS, dedicatedLimit, dedicated,
+    total: main + privatePools + DATABASE_LISTENER_CONNECTIONS + dedicated };
+}
+
+const preparedQueryStates = new WeakMap<object, PreparedQueryState>();
+
+export function preparedStatementStats(db: Db): PreparedQueryStats | null {
+  const state = preparedQueryStates.get(db);
+  return state ? preparedQueryStats(state) : null;
+}
+
+export function dedicatedDbConnectionStats(db: Db): DedicatedDbConnectionStats | null {
+  const set = dedicatedConnectionSets.get(db);
+  return set ? { ...set.stats } : null;
+}
+
+function trackClientEnd(client: Db, onEnd: (timeoutSeconds: number | undefined) => Promise<void> | void): void {
+  const sql = client.$client;
+  const end = sql.end;
+  sql.end = async (options?: { timeout?: number }) => {
+    await Promise.all([onEnd(options?.timeout), end(options)]);
+  };
+}
+
+async function endDedicatedConnections(clients: Db[], timeoutSeconds: number): Promise<void> {
+  await Promise.all(clients.map(client => client.$client.end({ timeout: timeoutSeconds }).catch(() => undefined)));
+}
+
+export async function closeDedicatedDbConnections(db: Db, timeoutSeconds: number): Promise<void> {
+  const set = dedicatedConnectionSets.get(db);
+  if (!set) return;
+  set.closed = true;
+  await endDedicatedConnections(set.idle.splice(0), timeoutSeconds);
+}
+
+export interface OwnedDatabaseListener {
+  listen: Db["$client"]["listen"];
+  close(): Promise<void>;
+}
+
+export function createOwnedDatabaseListener(db: Db): OwnedDatabaseListener {
+  const factory = ownedDatabaseListenerFactories.get(db);
+  if (!factory) throw new Error("owned_listener_requires_create_db");
+  const owned = factory();
+  return {
+    listen: owned.$client.listen.bind(owned.$client),
+    close: () => owned.$client.end({ timeout: 1 }),
+  };
+}
+
+export type DedicatedDbConnectionOptions = { admitWithoutWaiting?: boolean };
+
+export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>,
+  options: DedicatedDbConnectionOptions = {}): Promise<T> {
+  const set = dedicatedConnectionSets.get(db);
+  if (!set) throw new Error("dedicated_connection_requires_create_db");
+  await admitDedicatedConnection(set, options.admitWithoutWaiting === true || holdsLiveDedicatedOrTransaction(set));
+  const hold: DedicatedConnectionHold = { set, active: true };
+  let dedicated: Db | undefined;
+  let completed = false;
+  try {
+    while (!dedicated && set.idle.length) {
+      const candidate = set.idle.pop()!;
+      if (!set.ended.has(candidate)) dedicated = candidate;
+    }
+    dedicated ??= set.create();
+    const connection = dedicated;
+    const result = await heldDedicatedConnections.run([...(heldDedicatedConnections.getStore() ?? []), hold], () => action(connection));
+    completed = true;
+    return result;
+  } finally {
+    hold.active = false;
+    try {
+      if (dedicated && completed && !set.closed && !set.ended.has(dedicated)
+        && (set.idle.length < DEDICATED_CONNECTION_IDLE_MAX || set.idle.length + set.inUse <= set.limit)) {
+        set.idle.push(dedicated);
+      } else if (dedicated && !set.ended.has(dedicated)) {
+        await dedicated.$client.end({ timeout: 1 });
+      }
+    } finally {
+      releaseDedicatedSlot(set);
+    }
+  }
 }
 
 // postgres.js pipelines a query onto a busy connection when none is idle, so
@@ -598,7 +825,6 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
 // private pool, created on first use and shared for the owner's lifetime.
 const livenessDbFactories = new WeakMap<object, () => Db>();
 const livenessDbs = new WeakMap<object, Db>();
-const LIVENESS_POOL_MAX_CONNECTIONS = 2;
 
 /** The private liveness pool for a `createDb` client; other clients (test
  * doubles, transactions) are returned unchanged. */
@@ -612,10 +838,101 @@ export function livenessDb(db: Db): Db {
   return created;
 }
 
+const controllerLeaseDbFactories = new WeakMap<object, () => Db>();
+const controllerLeaseDbs = new WeakMap<object, Db>();
+
+export function controllerLeaseDb(db: Db): Db {
+  const existing = controllerLeaseDbs.get(db);
+  if (existing) return existing;
+  const factory = controllerLeaseDbFactories.get(db);
+  if (!factory) return db;
+  const created = factory();
+  controllerLeaseDbs.set(db, created);
+  return created;
+}
+
+const controllerInstanceLeaseDbFactories = new WeakMap<object, (statementTimeoutMs: number | null) => Db>();
+const controllerInstanceLeaseDbs = new WeakMap<object, Db>();
+
+/** One private connection for the server's controller-instance lease, so its
+ * renewal never waits behind request or worker traffic on the main pool.
+ * `statementTimeoutMs` (first call wins) is a connection-level
+ * `statement_timeout`: the server cancels a slow renewal, so it never holds the
+ * single connection that the next renewal needs, at no extra round trip. */
+export function controllerInstanceLeaseDb(db: Db, options: { statementTimeoutMs?: number | null } = {}): Db {
+  const existing = controllerInstanceLeaseDbs.get(db);
+  if (existing) return existing;
+  const factory = controllerInstanceLeaseDbFactories.get(db);
+  if (!factory) return db;
+  const created = factory(options.statementTimeoutMs ?? null);
+  controllerInstanceLeaseDbs.set(db, created);
+  return created;
+}
+
+/** Replaces the lease connection with one that sends no `statement_timeout`
+ * startup parameter, for a connection pooler that refuses it. */
+export function controllerInstanceLeaseDbWithoutStatementTimeout(db: Db): Db {
+  const factory = controllerInstanceLeaseDbFactories.get(db);
+  if (!factory) return db;
+  const previous = controllerInstanceLeaseDbs.get(db);
+  const created = factory(null);
+  controllerInstanceLeaseDbs.set(db, created);
+  void previous?.$client.end({ timeout: 0 }).catch(() => undefined);
+  return created;
+}
+
 /** Ends the liveness pool if one was created. The ended pool stays cached, so
  * a late renewal fails like a query on the ended primary pool. */
 export async function closeLivenessDb(db: Db, timeoutSeconds: number): Promise<void> {
-  await livenessDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+  await Promise.all([livenessDbs.get(db)?.$client.end({ timeout: timeoutSeconds }),
+    controllerLeaseDbs.get(db)?.$client.end({ timeout: timeoutSeconds }),
+    controllerInstanceLeaseDbs.get(db)?.$client.end({ timeout: timeoutSeconds })]);
+}
+
+// Control checkpoints must not occupy the request or lease-renewal pools
+// during an aligned burst. Share at most three lazy connections per owner.
+const checkpointDbFactories = new WeakMap<object, () => Db>();
+const checkpointDbs = new WeakMap<object, Db>();
+const closedCheckpointOwners = new WeakSet<object>();
+
+/** The bounded controller checkpoint pool; transactions and test doubles keep
+ * their existing database when they have no owning client factory. */
+export function checkpointDb(db: Db): Db {
+  const existing = checkpointDbs.get(db);
+  if (existing) return existing;
+  const factory = checkpointDbFactories.get(db);
+  if (!factory) return db;
+  if (closedCheckpointOwners.has(db)) throw new Error("checkpoint_pool_closed");
+  const created = factory();
+  checkpointDbs.set(db, created);
+  return created;
+}
+
+/** Fence lazy creation immediately, and keep any ended pool cached. */
+export async function closeCheckpointDb(db: Db, timeoutSeconds: number): Promise<void> {
+  closedCheckpointOwners.add(db);
+  await checkpointDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+}
+
+// Managed file publication holds an agent lock while transferring bytes. A
+// stalled object store must not consume request or controller-renewal capacity.
+const fileStorageDbFactories = new WeakMap<object, () => Db>();
+const fileStorageDbs = new WeakMap<object, Db>();
+const closedFileStorageOwners = new WeakSet<object>();
+export function fileStorageDb(db: Db): Db {
+  const existing = fileStorageDbs.get(db);
+  if (existing) return existing;
+  const factory = fileStorageDbFactories.get(db);
+  if (!factory) return db; // Preserve the caller's transaction/savepoint.
+  if (closedFileStorageOwners.has(db)) throw new Error("file_storage_pool_closed");
+  const created = factory();
+  fileStorageDbs.set(db, created);
+  fileStorageDbs.set(created, created);
+  return created;
+}
+export async function closeFileStorageDb(db: Db, timeoutSeconds: number): Promise<void> {
+  closedFileStorageOwners.add(db);
+  await fileStorageDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
 }
 
 export function createDb(url: string, options?: DatabaseClientOptions) {
@@ -623,22 +940,53 @@ export function createDb(url: string, options?: DatabaseClientOptions) {
   return createDbClient(url, resolved);
 }
 
-function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object) {
-  // Pass the URL so fork-specific socket inactivity protection can respect
-  // postgres.js multi-host failover behavior on the primary and private pools.
+function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object, dedicatedSet?: DedicatedConnectionSet) {
   const sql = postgres(url, postgresJsOptions(resolved, url));
+  const preparedState = resolved.prepare === true
+    ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
+    : undefined;
+  if (preparedState) installPreparedQueries(sql, preparedState);
   const key = hostPortKeyOrNull(url);
   if (key) registerClient(key, sql);
   // A disconnect can lose the response after a statement has committed.
   // postgres.js calls that error "write CONNECTION_CLOSED" too, so the
   // message cannot establish that replay is safe. Leave retries to callers
   // that know the complete operation is idempotent.
-  const db = installDatabaseWorkSignals(drizzlePg(sql, { schema }), owner);
-  dedicatedDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+  const db = installDatabaseWorkSignals(drizzleWithLazyTransactionQueries(sql, schema), owner);
+  installDatabaseResponseCapture(db, schema);
+  markOpenTransactions(db);
+  if (preparedState) preparedQueryStates.set(db, preparedState);
+  const ownerSet = owner ? dedicatedConnectionSets.get(owner) : undefined;
+  if (dedicatedSet) {
+    trackClientEnd(db, () => { dedicatedSet.ended.add(db); });
+    dedicatedConnectionSets.set(db, dedicatedSet);
+  } else if (ownerSet) {
+    dedicatedConnectionSets.set(db, ownerSet);
+  } else {
+    const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(url, {
+      ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+    }, db, set), resolved);
+    dedicatedConnectionSets.set(db, set);
+    trackClientEnd(db, timeoutSeconds => closeDedicatedDbConnections(db, timeoutSeconds ?? 1));
+  }
+  ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
+    ...resolved, maxConnections: 1,
   }, db));
   livenessDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: LIVENESS_POOL_MAX_CONNECTIONS, applicationName: "paperclip-controller-lease",
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.liveness, applicationName: "paperclip-controller-lease",
+  }, db));
+  controllerLeaseDbFactories.set(db, () => createDbClient(url, {
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.legacyControllerLease, applicationName: "paperclip-legacy-controller-lease",
+  }, db));
+  controllerInstanceLeaseDbFactories.set(db, statementTimeoutMs => createDbClient(url, {
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.controllerInstanceLease, applicationName: "paperclip-controller-instance-lease",
+    statementTimeoutMs: statementTimeoutMs ?? 0,
+  }, db));
+  checkpointDbFactories.set(db, () => createDbClient(url, {
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.checkpoint, applicationName: "paperclip-runner-checkpoint",
+  }, db));
+  fileStorageDbFactories.set(db, () => createDbClient(url, {
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.fileStorage, applicationName: "paperclip-file-storage",
   }, db));
   return db;
 }
@@ -831,6 +1179,60 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0339_little_night_nurse.sql",
   "0352_luxuriant_carmella_unuscione.sql",
   "0376_late_logan.sql",
+  "0389_mean_scream.sql",
+  "0390_narrow_the_executioner.sql",
+  "0391_tool_review_company_expiry.sql",
+  "0392_funny_adam_warlock.sql",
+  "0393_open_madame_web.sql",
+  "0394_steady_epoch.sql",
+  "0395_boring_professor_monster.sql",
+  "0396_ambitious_micromax.sql",
+  "0397_brave_hulk.sql",
+  "0398_salty_killraven.sql",
+  "0399_third_roulette.sql",
+  "0400_small_frightful_four.sql",
+  "0401_open_grandmaster.sql",
+  "0403_tranquil_firestar.sql",
+  "0404_tan_paladin.sql",
+  "0405_known_madrox.sql",
+  "0406_yielding_random.sql",
+  "0407_ambitious_onslaught.sql",
+  "0408_absent_phantom_reporter.sql",
+  "0409_yummy_ultimates.sql",
+  "0410_ancient_malice.sql",
+  "0411_natural_cerise.sql",
+  "0414_zippy_war_machine.sql",
+  "0415_greedy_star_brand.sql",
+  "0416_short_red_skull.sql",
+  "0417_uneven_zuras.sql",
+  "0418_freezing_kinsey_walden.sql",
+  "0419_real_scrambler.sql",
+  "0420_tearful_squadron_supreme.sql",
+  "0421_tired_kronos.sql",
+  "0422_closed_edwin_jarvis.sql",
+  "0427_slippery_impossible_man.sql",
+  "0440_strong_mole_man.sql",
+  "0443_premium_puff_adder.sql",
+  "0444_legal_reavers.sql",
+  "0455_legacy_controller_process.sql",
+  "0458_petite_frightful_four.sql",
+  "0461_curious_ben_parker.sql",
+  "0462_lumpy_ronan.sql",
+  "0463_pending_budget_cancellation_index.sql",
+  "0464_chat_review_lookup_indexes.sql",
+  "0465_native_session_run_index.sql",
+  "0466_chat_admission_issue_index.sql",
+  "0467_environment_lease_backup_scope_index.sql",
+  "0468_workspace_activity_context_index.sql",
+  "0469_created_from_legacy_origin_run_index.sql",
+  "0477_zippy_photon.sql",
+  "0478_heartbeat_runs_queued_created_index.sql",
+  "0480_runner_api_capture_pending_deletes.sql",
+  "0484_wakeup_request_run_index.sql",
+  "0494_heartbeat_runs_company_finished_index.sql",
+  "0495_heartbeat_runs_settled_process_indexes.sql",
+  "0503_tiny_rage.sql",
+  "0507_numerous_whizzer.sql",
 ]);
 
 export type MigrationProgress = (phase: "inspect" | "reconcile" | "prepare" | "statement" | "journal" | "verify", file?: string, statement?: number) => void;
@@ -898,6 +1300,15 @@ async function applyPendingMigrationsManually(
                 }
               }
             }
+            // Fork 0382 already removed the issuer index. Adapt only this
+            // published statement; a duplicate provider/account key must still
+            // abort the transaction without a migration receipt.
+            if (migrationFile === "0473_better_auth_account_identity.sql"
+              && hash === "5a6438d8f658cc28a77260b5df84115537969e2fb28caa92c185059c393bb6d2"
+              && statement === 'DROP INDEX "account_issuer_account_id_uq";') {
+              await sql.unsafe('DROP INDEX IF EXISTS "account_issuer_account_id_uq"');
+              continue;
+            }
             // Older dev schemas can lack a replaced constraint. Preserve the
             // published SQL/hash while allowing the harmless drop to proceed.
             const executable = statement.replace(
@@ -917,7 +1328,34 @@ async function applyPendingMigrationsManually(
             folderMillisByFileName.get(migrationFile) ?? Date.now(),
           );
         };
-        if (MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS.has(migrationFile)) {
+        if (migrationFile === PROJECT_ENVIRONMENT_OVERLAP.dropFile) {
+          const repairFile = PROJECT_ENVIRONMENT_OVERLAP.repairFile;
+          const repairContent = await readMigrationFileContent(repairFile);
+          const repairHash = createHash("sha256").update(repairContent).digest("hex");
+          const dropIndex = orderedPendingMigrations.indexOf(migrationFile);
+          if (hash !== PROJECT_ENVIRONMENT_OVERLAP.dropSha256
+            || repairHash !== PROJECT_ENVIRONMENT_OVERLAP.repairSha256
+            || orderedPendingMigrations[dropIndex + 1] !== repairFile
+            || await migrationHistoryEntryExists(sql, qualifiedTable, columnNames, repairFile, repairHash)) {
+            throw new Error("Project environment migration pair does not match the qualified overlap repair");
+          }
+          await runInTransaction(sql, async () => {
+            await sql.unsafe('LOCK TABLE "public"."projects" IN ACCESS EXCLUSIVE MODE');
+            await sql.unsafe(`CREATE TEMP TABLE paperclip_project_environment_overlap ON COMMIT DROP AS
+              SELECT id, environment_id FROM "public"."projects" WHERE environment_id IS NOT NULL`);
+            await applyMigration();
+            let ordinal = 0;
+            for (const statement of splitMigrationStatements(repairContent)) {
+              progress?.("statement", repairFile, ++ordinal);
+              await sql.unsafe(statement);
+            }
+            await sql.unsafe(`UPDATE "public"."projects" AS project SET environment_id = legacy.environment_id
+              FROM pg_temp.paperclip_project_environment_overlap AS legacy WHERE project.id = legacy.id`);
+            progress?.("journal", repairFile);
+            await recordMigrationHistoryEntry(sql, qualifiedTable, columnNames, repairFile, repairHash,
+              folderMillisByFileName.get(repairFile) ?? Date.now());
+          });
+        } else if (MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS.has(migrationFile)) {
           await applyMigration();
         } else {
           await runInTransaction(sql, applyMigration);
@@ -1219,16 +1657,19 @@ async function loadAppliedMigrations(
   const qualifiedTable = `${quotedSchema}.${quoteIdentifier(DRIZZLE_MIGRATIONS_TABLE)}`;
   const columnNames = await getMigrationTableColumnNames(sql, migrationTableSchema);
 
-  if (columnNames.has("name")) {
+  if (columnNames.has("name") && !columnNames.has("hash")) {
     const rows = await sql.unsafe<{ name: string }[]>(`SELECT name FROM ${qualifiedTable} ORDER BY id`);
     return rows.map((row) => row.name).filter((name): name is string => Boolean(name));
   }
 
   if (columnNames.has("hash")) {
-    const rows = await sql.unsafe<{ hash: string }[]>(`SELECT hash FROM ${qualifiedTable} ORDER BY id`);
+    const hasName = columnNames.has("name");
+    const rows = await sql.unsafe<{ hash: string; name?: string }[]>(
+      `SELECT hash${hasName ? ", name" : ""} FROM ${qualifiedTable} ORDER BY id`,
+    );
     const hashesToMigrationFiles = await mapHashesToMigrationFiles(availableMigrations);
     const appliedFromHashes = rows
-      .map((row) => hashesToMigrationFiles.get(row.hash))
+      .map((row) => hashesToMigrationFiles.get(row.hash) ?? row.name)
       .filter((name): name is string => Boolean(name));
 
     if (appliedFromHashes.length > 0) {

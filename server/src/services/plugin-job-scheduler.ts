@@ -1,57 +1,13 @@
-/**
- * PluginJobScheduler — tick-based scheduler for plugin scheduled jobs.
- *
- * The scheduler is the central coordinator for all plugin cron jobs. It
- * periodically ticks (default every 30 seconds), queries the `plugin_jobs`
- * table for jobs whose `nextRunAt` has passed, dispatches `runJob` RPC calls
- * to the appropriate worker processes, records each execution in the
- * `plugin_job_runs` table, and advances the scheduling pointer.
- *
- * ## Responsibilities
- *
- * 1. **Tick loop** — A `setInterval`-based loop fires every `tickIntervalMs`
- *    (default 30s). Each tick scans for due jobs and dispatches them.
- *
- * 2. **Cron parsing & next-run calculation** — Uses the lightweight built-in
- *    cron parser ({@link parseCron}, {@link nextCronTick}) to compute the
- *    `nextRunAt` timestamp after each run or when a new job is registered.
- *
- * 3. **Overlap prevention** — Before dispatching a job, the scheduler checks
- *    for an existing `running` run for the same job. If one exists, the job
- *    is skipped for that tick.
- *
- * 4. **Job run recording** — Every execution creates a `plugin_job_runs` row:
- *    `queued` → `running` → `succeeded` | `failed`. Duration and error are
- *    captured.
- *
- * 5. **Lifecycle integration** — The scheduler exposes `registerPlugin()` and
- *    `unregisterPlugin()` so the host lifecycle manager can wire up job
- *    scheduling when plugins start/stop. On registration, the scheduler
- *    computes `nextRunAt` for all active jobs that don't already have one.
- *
- * 6. **Expiry reconciliation** — A second `setInterval` loop (default 60s,
- *    independent of the tick loop) sweeps occurrences whose lease has
- *    genuinely expired (DB clock, plus a grace period) and takes each one
- *    over via `takeoverExpiredOccurrence`, settling it at the terminal
- *    `"unknown"` outcome. This never re-dispatches the job — see
- *    plugin-job-claims-store.ts's module doc for why blind replay is unsafe.
- *    Without this sweep, an occurrence whose worker crashed mid-lease (no
- *    completion write, no acknowledgement-revoke) would stay `running`
- *    forever. Dig 2026-09-02: lease churn under the old 90s TTL + 10-way
- *    concurrency is mitigated by a longer occurrence TTL, slightly lower
- *    maxConcurrentJobs, and richer takeover metrics (never silent unknown).
- *
- * @see PLUGIN_SPEC.md §17 — Scheduled Jobs
- * @see ./plugin-job-store.ts — Persistence layer
- * @see ./cron.ts — Cron parsing utilities
- */
-
 import type { Db } from "@paperclipai/db";
-import { pluginJobs } from "@paperclipai/db";
-import { and, eq, isNull } from "drizzle-orm";
+import { pluginJobs, pluginJobRuns, pluginJobOccurrences } from "@paperclipai/db";
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { PluginJobStore } from "./plugin-job-store.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { parseCron, nextCronTick, validateCron } from "./cron.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { registerDeadlineWork } from "./deadline-work.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { trackIdleWork } from "./task-admission.js";
 import type pino from "pino";
 import { logger } from "../middleware/logger.js";
 import {
@@ -118,7 +74,10 @@ const DEFAULT_RECONCILIATION_BATCH_LIMIT = 100;
 /**
  * Options for creating a PluginJobScheduler.
  */
+type Coordinator = ReturnType<typeof createDeliveryWorkCoordinator>;
+
 export interface PluginJobSchedulerOptions {
+  settlementTimeoutMs?: number;
   /** Suppress periodic database work while an unclaimed Cloud app stands by. */
   isBackgroundWorkEnabled?: () => boolean;
   /** Drizzle database instance. */
@@ -181,7 +140,7 @@ export interface PluginJobScheduler {
    *
    * Safe to call multiple times — subsequent calls are no-ops.
    */
-  start(): void;
+  start(coordinator?: Coordinator): Promise<void>;
 
   /**
    * Stop the scheduler tick loop.
@@ -189,7 +148,7 @@ export interface PluginJobScheduler {
    * In-flight job runs are NOT cancelled — they are allowed to finish
    * naturally. The tick loop simply stops firing.
    */
-  stop(): void;
+  stop(): Promise<void>;
 
   /**
    * Register a plugin with the scheduler.
@@ -229,7 +188,7 @@ export interface PluginJobScheduler {
    *
    * @internal
    */
-  tick(): Promise<void>;
+  tick(signal?: AbortSignal): Promise<void>;
 
   /**
    * Run a single expiry-reconciliation sweep immediately (for testing).
@@ -300,6 +259,28 @@ export function createPluginJobScheduler(
   /** Timer handle for the expiry-reconciliation sweep. */
   let reconciliationTimer: ReturnType<typeof setInterval> | null = null;
 
+  let worker: ReturnType<typeof registerDeadlineWork> | undefined;
+  const inFlight = new Set<Promise<unknown>>();
+  const subscriptions = new Map<string, () => void>();
+  const unregistered = new Set<string>();
+  const pendingSettlements = new Map<string, { persist: () => Promise<void>; running?: Promise<void> }>();
+  let stopped = false;
+  let nextDeadline: number | null = null;
+  function track<T>(promise: Promise<T>): Promise<T> {
+    const tracked = trackIdleWork(promise);
+    inFlight.add(tracked);
+    void tracked.then(() => inFlight.delete(tracked), () => inFlight.delete(tracked));
+    return tracked;
+  }
+
+  async function settle(jobId: string) {
+    const entry = pendingSettlements.get(jobId);
+    if (!entry) return;
+    entry.running ??= entry.persist().finally(() => { entry.running = undefined; });
+    await entry.running;
+    if (pendingSettlements.get(jobId) === entry) pendingSettlements.delete(jobId);
+  }
+
   /** Whether the scheduler is running. */
   let running = false;
 
@@ -329,8 +310,8 @@ export function createPluginJobScheduler(
    * transaction, so a crash between claiming and dispatching cannot lose or
    * duplicate the schedule pointer advance.
    */
-  async function tick(): Promise<void> {
-    if (options.isBackgroundWorkEnabled?.() === false) return;
+  async function tick(signal?: AbortSignal): Promise<void> {
+    if (stopped || signal?.aborted || options.isBackgroundWorkEnabled?.() === false) return;
     // Prevent overlapping ticks (in case a tick takes longer than the interval)
     if (tickInProgress) {
       log.debug("skipping tick — previous tick still in progress");
@@ -348,12 +329,32 @@ export function createPluginJobScheduler(
       // liveness are "local pressure" checks (this replica's own in-memory
       // state), applied as an eligibility filter on locked candidate rows
       // before any of them are claimed — see claimDueOccurrences's isEligible.
+      const settlements = await Promise.allSettled([...pendingSettlements.keys()].map(settle));
+      const failedSettlement = settlements.find(result => result.status === "rejected");
+      let dueJobIds: string[] | undefined;
+      if (worker || signal) {
+        const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.status, "active"));
+        const runnable = jobs.filter(job => !unregistered.has(job.pluginId) && workerManager.isRunning(job.pluginId)
+          && !activeJobs.has(job.id) && !pendingSettlements.has(job.id) && job.schedule && !validateCron(job.schedule));
+        const outstanding = runnable.length ? await db.select({ jobId: pluginJobRuns.jobId }).from(pluginJobRuns)
+          .where(and(inArray(pluginJobRuns.jobId, runnable.map(job => job.id)), inArray(pluginJobRuns.status, ["pending", "queued", "running"]))) : [];
+        const blocked = new Set(outstanding.map(run => run.jobId));
+        const [lease] = await db.select({ expiresAt: pluginJobOccurrences.leaseExpiresAt }).from(pluginJobOccurrences)
+          .where(and(inArray(pluginJobOccurrences.status, ["pending", "queued", "running"]), isNotNull(pluginJobOccurrences.leaseExpiresAt)))
+          .orderBy(asc(pluginJobOccurrences.leaseExpiresAt)).limit(1);
+        nextDeadline = lease?.expiresAt ? lease.expiresAt.getTime() + reconciliationGraceMs : null;
+        dueJobIds = [];
+        for (const job of runnable) {
+          if (blocked.has(job.id)) continue;
+          const deadline = job.nextRunAt ?? await bootstrapSchedule(job, now);
+          if (!deadline) continue;
+          if (deadline <= now) dueJobIds.push(job.id);
+          else nextDeadline = Math.min(nextDeadline ?? Infinity, deadline.getTime());
+        }
+      }
       const capacity = maxConcurrentJobs - activeJobs.size;
-      if (capacity <= 0) {
-        log.warn(
-          { maxConcurrentJobs, activeJobCount: activeJobs.size },
-          "max concurrent jobs reached, skipping tick claim",
-        );
+      if (capacity <= 0 || dueJobIds?.length === 0) {
+        if (failedSettlement) throw failedSettlement.reason;
         return;
       }
 
@@ -362,8 +363,9 @@ export function createPluginJobScheduler(
         claims = await claimDueOccurrences(db, {
           now,
           limit: capacity,
+          jobIds: dueJobIds,
           isEligible: (job) => {
-            if (activeJobs.has(job.id)) {
+            if (signal?.aborted || stopped || options.isBackgroundWorkEnabled?.() === false || unregistered.has(job.pluginId) || pendingSettlements.has(job.id) || activeJobs.has(job.id)) {
               log.debug(
                 { jobId: job.id, jobKey: job.jobKey, pluginId: job.pluginId },
                 "skipping job — already running (overlap prevention)",
@@ -384,21 +386,27 @@ export function createPluginJobScheduler(
         });
       } catch (err) {
         log.error({ err: err instanceof Error ? err.message : String(err) }, "failed to claim due occurrences");
+        if (signal) throw err;
         return;
       }
 
       if (claims.length === 0) {
+        if (dueJobIds?.length) nextDeadline = Math.min(nextDeadline ?? Infinity, Date.now() + tickIntervalMs);
+        if (failedSettlement) throw failedSettlement.reason;
         return;
       }
 
       log.debug({ count: claims.length }, "claimed due occurrences");
 
-      await Promise.allSettled(claims.map((claimed) => dispatchJob(claimed)));
+      const executions = claims.map(claimed => track(dispatchJob(claimed)));
+      if (!worker && !signal) await Promise.allSettled(executions);
+      if (failedSettlement) throw failedSettlement.reason;
     } catch (err) {
       log.error(
         { err: err instanceof Error ? err.message : String(err) },
         "scheduler tick error",
       );
+      if (signal) throw err;
     } finally {
       tickInProgress = false;
     }
@@ -601,6 +609,7 @@ export function createPluginJobScheduler(
     jobLog: pino.Logger,
     input: {
       occurrenceId: string;
+      jobId: string;
       claim: OccurrenceClaim;
       runId: string;
       status: Extract<PluginJobRunStatus, "succeeded" | "failed">;
@@ -608,8 +617,12 @@ export function createPluginJobScheduler(
       durationMs: number;
     },
   ): Promise<{ occurrence: unknown; run: PluginJobRunRow } | null> {
+    const persist = () => db.transaction(async tx => {
+      await tx.execute(sql`select set_config('statement_timeout', ${String(options.settlementTimeoutMs ?? 30_000)}, true)`);
+      return completeOccurrence(tx as unknown as Db, input);
+    });
     try {
-      const completed = await completeOccurrence(db, input);
+      const completed = await persist();
       if (!completed) {
         // Another executor already resolved this occurrence (e.g.
         // reconciliation took it over as "unknown" while this RPC was still
@@ -633,6 +646,10 @@ export function createPluginJobScheduler(
         },
         "failed to write occurrence completion",
       );
+      pendingSettlements.set(input.jobId, { persist: async () => {
+        const settled = await persist();
+        if (!settled) await reportRejectedOccurrenceWrite(jobLog, input.occurrenceId, input.claim, "complete:retry");
+      } });
       return null;
     }
   }
@@ -664,8 +681,6 @@ export function createPluginJobScheduler(
     let stopRenewal: (() => void) | null = null;
 
     try {
-      await jobStore.markRunning(run.id);
-
       // Acknowledge before dispatching: from this point on, lifecycle
       // revoke (disable/unload) must leave this occurrence to drain rather
       // than force-cancelling it. A null return means the claim already
@@ -701,6 +716,7 @@ export function createPluginJobScheduler(
 
       const durationMs = Date.now() - startedAt;
       const completed = await safeCompleteOccurrence(jobLog, {
+        jobId,
         occurrenceId: occurrence.id,
         claim,
         runId: run.id,
@@ -717,6 +733,7 @@ export function createPluginJobScheduler(
       jobLog.error({ durationMs, err: errorMessage }, "job execution failed");
 
       await safeCompleteOccurrence(jobLog, {
+        jobId,
         occurrenceId: occurrence.id,
         claim,
         runId: run.id,
@@ -727,6 +744,7 @@ export function createPluginJobScheduler(
     } finally {
       stopRenewal?.();
       activeJobs.delete(jobId);
+      worker?.wake();
     }
   }
 
@@ -743,6 +761,7 @@ export function createPluginJobScheduler(
     jobId: string,
     trigger: "manual" | "retry" = "manual",
   ): Promise<TriggerJobResult> {
+    if (stopped || options.isBackgroundWorkEnabled?.() === false) throw new Error("Plugin job scheduler is not accepting work");
     const job = await jobStore.getJobById(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
@@ -754,7 +773,7 @@ export function createPluginJobScheduler(
       );
     }
 
-    if (!workerManager.isRunning(job.pluginId)) {
+    if (stopped || unregistered.has(job.pluginId) || !workerManager.isRunning(job.pluginId)) {
       throw new Error(
         `Worker for plugin "${job.pluginId}" is not running — cannot trigger job`,
       );
@@ -763,7 +782,9 @@ export function createPluginJobScheduler(
     // Atomic claim: refuses if the job already has a live claimed
     // occurrence (scheduled or manual) — replaces the prior in-memory-only
     // + best-effort DB overlap check with a single fenced transaction.
-    const claimed = await claimManualOccurrence(db, { jobId, trigger });
+    const claimed = await claimManualOccurrence(db, { jobId, trigger, isEligible: current =>
+      !stopped && options.isBackgroundWorkEnabled?.() !== false && !unregistered.has(current.pluginId)
+      && workerManager.isRunning(current.pluginId) && !activeJobs.has(jobId) && !pendingSettlements.has(jobId) });
     if (!claimed) {
       throw new Error(
         `Job "${job.jobKey}" is already running — cannot trigger while in progress`,
@@ -771,7 +792,7 @@ export function createPluginJobScheduler(
     }
 
     // Dispatch in background — don't block the caller
-    void executeClaimedRun(claimed, trigger, new Date().toISOString());
+    void track(executeClaimedRun(claimed, trigger, new Date().toISOString()));
 
     return { runId: claimed.run.id, jobId };
   }
@@ -849,26 +870,17 @@ export function createPluginJobScheduler(
         continue;
       }
 
-      const cron = parseCron(job.schedule);
-      const nextRunAt = nextCronTick(cron, new Date());
-      if (!nextRunAt) continue;
-
-      // CAS on next_run_at IS NULL: makes this safe even if two replicas
-      // call registerPlugin for the same plugin concurrently — only the
-      // first write lands, the second is a harmless no-op.
-      const [updated] = await db
-        .update(pluginJobs)
-        .set({ nextRunAt, updatedAt: new Date() })
-        .where(and(eq(pluginJobs.id, job.id), isNull(pluginJobs.nextRunAt)))
-        .returning();
-
-      if (updated) {
-        log.debug(
-          { jobId: job.id, jobKey: job.jobKey, nextRunAt: nextRunAt.toISOString() },
-          "bootstrapped nextRunAt for job",
-        );
-      }
+      await bootstrapSchedule(job, new Date());
     }
+  }
+
+  async function bootstrapSchedule(job: typeof pluginJobs.$inferSelect, now: Date) {
+    const nextRunAt = computeNextRunAtForJob(job, now);
+    if (!nextRunAt) return null;
+    const [updated] = await db.update(pluginJobs).set({ nextRunAt, updatedAt: now })
+      .where(and(eq(pluginJobs.id, job.id), eq(pluginJobs.status, "active"), eq(pluginJobs.schedule, job.schedule), isNull(pluginJobs.nextRunAt)))
+      .returning({ nextRunAt: pluginJobs.nextRunAt });
+    return updated?.nextRunAt ?? nextRunAt;
   }
 
   // -----------------------------------------------------------------------
@@ -877,11 +889,25 @@ export function createPluginJobScheduler(
 
   async function registerPlugin(pluginId: string): Promise<void> {
     log.info({ pluginId }, "registering plugin with job scheduler");
-    await ensureNextRunTimestamps(pluginId);
+    unregistered.delete(pluginId);
+    subscriptions.get(pluginId)?.();
+    const handle = workerManager.getWorker?.(pluginId);
+    if (handle) {
+      const wake = () => worker?.wake();
+      handle.on("status", wake);
+      subscriptions.set(pluginId, () => handle.off("status", wake));
+    }
+    if (!worker) await ensureNextRunTimestamps(pluginId);
+    worker?.wake();
   }
 
   async function unregisterPlugin(pluginId: string): Promise<void> {
     log.info({ pluginId }, "unregistering plugin from job scheduler");
+
+    unregistered.add(pluginId);
+    subscriptions.get(pluginId)?.();
+    subscriptions.delete(pluginId);
+    worker?.wake();
 
     // Revoke only occurrences the worker was never actually asked to run
     // (acknowledged_at IS NULL) — those are safe to force-cancel. Occurrences
@@ -917,21 +943,36 @@ export function createPluginJobScheduler(
   // Lifecycle: start / stop
   // -----------------------------------------------------------------------
 
-  function start(): void {
+  async function start(coordinator?: Coordinator): Promise<void> {
     if (running) {
-      log.debug("scheduler already running");
+      await worker?.ready;
       return;
     }
 
+    stopped = false;
     running = true;
+    if (coordinator) {
+      worker = registerDeadlineWork(coordinator, DELIVERY_QUEUES.pluginSchedules, {
+        canRun: () => running && options.isBackgroundWorkEnabled?.() !== false,
+        run: signal => track((async () => {
+          await reconcile();
+          await tick(signal);
+        })()),
+        next: async () => nextDeadline,
+        retryMs: tickIntervalMs,
+        notificationCoalesceMs: tickIntervalMs,
+      });
+      await worker.ready;
+      return;
+    }
     tickTimer = setInterval(() => {
-      void tick();
+      void track(tick());
     }, tickIntervalMs);
     reconciliationTimer = setInterval(() => {
       // `reconcile()` never throws (see its own try/finally) so this bare
       // fire-and-forget call cannot become an unhandled rejection, but the
       // `void` documents that intent explicitly.
-      void reconcile();
+      void track(reconcile());
     }, reconciliationIntervalMs);
 
     log.info(
@@ -940,7 +981,8 @@ export function createPluginJobScheduler(
     );
   }
 
-  function stop(): void {
+  async function stop(): Promise<void> {
+    stopped = true;
     // Always clear timers defensively, even if `running` is already false,
     // to prevent leaked interval timers.
     if (tickTimer !== null) {
@@ -952,8 +994,15 @@ export function createPluginJobScheduler(
       reconciliationTimer = null;
     }
 
-    if (!running) return;
     running = false;
+    await worker?.stop();
+    worker = undefined;
+    for (const unsubscribe of subscriptions.values()) unsubscribe();
+    subscriptions.clear();
+    while (inFlight.size) await Promise.allSettled([...inFlight]);
+    const settlements = await Promise.allSettled([...pendingSettlements.keys()].map(settle));
+    const failures = settlements.filter(result => result.status === "rejected");
+    if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Plugin job completion persistence failed during shutdown");
 
     log.info(
       { activeJobCount: activeJobs.size },
@@ -984,7 +1033,7 @@ export function createPluginJobScheduler(
     stop,
     registerPlugin,
     unregisterPlugin,
-    triggerJob,
+    triggerJob: (id, trigger) => track(triggerJob(id, trigger)),
     tick,
     reconcile,
     diagnostics,

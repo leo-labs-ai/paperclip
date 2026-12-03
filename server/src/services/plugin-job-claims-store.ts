@@ -1,4 +1,5 @@
-import { and, asc, eq, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { Db } from "@paperclipai/db";
 import { pluginJobs, pluginJobRuns, pluginJobOccurrences } from "@paperclipai/db";
 import type { PluginJobRunStatus, PluginJobRunTrigger } from "@paperclipai/shared";
@@ -89,7 +90,14 @@ async function hasLiveOccurrence(txDb: Db, jobId: string): Promise<boolean> {
       ),
     )
     .limit(1);
-  return Boolean(live);
+  if (live) return true;
+  // Jobs started before occurrence claims have no lease. Their unresolved run
+  // still blocks dispatch until its owner settles it.
+  const [legacy] = await txDb.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
+    eq(pluginJobRuns.jobId, jobId), isNull(pluginJobRuns.occurrenceId),
+    inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
+  )).limit(1);
+  return Boolean(legacy);
 }
 
 function claimCondition(occurrenceId: string, claim: OccurrenceClaim) {
@@ -150,6 +158,7 @@ export async function claimDueOccurrences(
   input: {
     now: Date;
     limit: number;
+    jobIds?: string[];
     leaseTtlMs?: number;
     /**
      * Local-pressure filter (concurrency cap, worker liveness, overlap
@@ -179,7 +188,8 @@ export async function claimDueOccurrences(
     const dueJobs = await txDb
       .select()
       .from(pluginJobs)
-      .where(and(eq(pluginJobs.status, "active"), lte(pluginJobs.nextRunAt, input.now)))
+      .where(and(eq(pluginJobs.status, "active"), lte(pluginJobs.nextRunAt, input.now),
+        input.jobIds ? inArray(pluginJobs.id, input.jobIds) : undefined))
       .orderBy(asc(pluginJobs.nextRunAt))
       .limit(candidateLimit)
       .for("update", { skipLocked: true });
@@ -216,6 +226,7 @@ export async function claimDueOccurrences(
 
       const occurrenceRow = occurrenceRows[0];
       if (!occurrenceRow) continue;
+      if (claimed.length === 0) await notifyDeliveryWork(tx, DELIVERY_QUEUES.pluginSchedules);
       const occurrence = normalizeOccurrenceRow(occurrenceRow);
 
       const nextRunAt = input.computeNextRunAt(job, scheduledFor);
@@ -258,7 +269,7 @@ export async function claimDueOccurrences(
  */
 export async function claimManualOccurrence(
   db: Db,
-  input: { jobId: string; trigger?: PluginJobRunTrigger; leaseTtlMs?: number; now?: Date },
+  input: { jobId: string; trigger?: PluginJobRunTrigger; leaseTtlMs?: number; now?: Date; isEligible?: (job: PluginJobRow) => boolean },
 ): Promise<ClaimedOccurrence | null> {
   const trigger: PluginJobRunTrigger = input.trigger ?? "manual";
   const leaseTtlMs = input.leaseTtlMs ?? DEFAULT_OCCURRENCE_LEASE_TTL_MS;
@@ -272,9 +283,10 @@ export async function claimManualOccurrence(
       .from(pluginJobs)
       .where(eq(pluginJobs.id, input.jobId))
       .for("update");
-    if (!job || job.status !== "active") return null;
+    if (!job || job.status !== "active" || (input.isEligible && !input.isEligible(job))) return null;
 
     if (await hasLiveOccurrence(txDb, input.jobId)) return null;
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.pluginSchedules);
 
     const occurrenceRows = (await txDb.execute(sql`
       INSERT INTO plugin_job_occurrences
@@ -319,17 +331,17 @@ export async function acknowledgeOccurrence(
   db: Db,
   input: { occurrenceId: string; claim: OccurrenceClaim },
 ): Promise<PluginJobOccurrenceRow | null> {
-  const rows = await db
-    .update(pluginJobOccurrences)
-    .set({ status: "running", acknowledgedAt: new Date(), updatedAt: new Date() })
-    .where(
-      and(
-        claimCondition(input.occurrenceId, input.claim),
-        sql`${pluginJobOccurrences.status} in ('pending', 'queued')`,
-      ),
-    )
-    .returning();
-  return rows[0] ?? null;
+  return db.transaction(async tx => {
+    const now = new Date();
+    const [acknowledged] = await tx.update(pluginJobOccurrences)
+      .set({ status: "running", acknowledgedAt: now, updatedAt: now })
+      .where(and(claimCondition(input.occurrenceId, input.claim), inArray(pluginJobOccurrences.status, ["pending", "queued"])))
+      .returning();
+    if (!acknowledged) return null;
+    await tx.update(pluginJobRuns).set({ status: "running", startedAt: now })
+      .where(eq(pluginJobRuns.occurrenceId, input.occurrenceId));
+    return acknowledged;
+  });
 }
 
 /** Renew an occurrence's lease. No-ops (returns null) if the claim is stale. */
@@ -392,6 +404,7 @@ export async function completeOccurrence(
       .where(eq(pluginJobRuns.id, input.runId))
       .returning();
 
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.pluginSchedules);
     return { occurrence, run: run! };
   });
 }
@@ -517,6 +530,14 @@ export async function revokeUnacknowledgedOccurrences(
         .where(and(eq(pluginJobRuns.occurrenceId, occurrence.id), sql`${pluginJobRuns.status} in ('queued', 'running')`));
     }
 
+    // Older runs do not have an occurrence whose acknowledgement can be
+    // inspected. Retain upstream's guarded cancellation for those rows.
+    const legacy = await txDb.update(pluginJobRuns)
+      .set({ status: "cancelled", error: input.reason, finishedAt: now })
+      .where(and(eq(pluginJobRuns.pluginId, input.pluginId), isNull(pluginJobRuns.occurrenceId),
+        inArray(pluginJobRuns.status, ["pending", "queued", "running"]))).returning({ id: pluginJobRuns.id });
+    if (occurrences.length || legacy.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.pluginSchedules);
+
     return occurrences;
   });
 }
@@ -537,7 +558,7 @@ function normalizeOccurrenceRow(row: Record<string, unknown>): PluginJobOccurren
     const camelKey = toCamelCase(key);
     if (camelKey === "fence" && typeof value === "string") {
       normalized[camelKey] = Number(value);
-    } else if (camelKey.endsWith("At") && typeof value === "string") {
+    } else if ((camelKey.endsWith("At") || camelKey === "scheduledFor") && typeof value === "string") {
       normalized[camelKey] = new Date(value);
     } else {
       normalized[camelKey] = value;

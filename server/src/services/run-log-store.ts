@@ -1,12 +1,16 @@
-import { createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createGzip, createGunzip } from "node:zlib";
 import { pipeline } from "node:stream/promises";
-import { addAbortSignal } from "node:stream";
+import { addAbortSignal, pipeline as connectStreams } from "node:stream";
 import type { Readable } from "node:stream";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageProvider } from "../storage/types.js";
+import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
+import { createObjectRunLogStore } from "./object-run-log-store.js";
+import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
+
 import { notFound } from "../errors.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { logger } from "../middleware/logger.js";
@@ -25,7 +29,7 @@ import {
  * The DB column is the source of truth; the archiver flips it local_file → s3
  * (or local_file → missing when the hot file has vanished).
  */
-export type RunLogStoreType = "local_file" | "s3" | "missing";
+export type RunLogStoreType = "local_file" | "s3" | "missing" | "s3_segments" | "s3_archive";
 
 /** Object-key namespace for archived run-logs: `<companyId>/run-logs/<agentId>/<runId>.ndjson.gz`. */
 export const RUN_LOG_OBJECT_NAMESPACE = "run-logs";
@@ -33,6 +37,7 @@ export const RUN_LOG_OBJECT_NAMESPACE = "run-logs";
 /** Minimal storage surface the store needs to stream an archived (s3) run-log back. */
 export interface RunLogS3Reader {
   getObject(input: { objectKey: string; signal?: AbortSignal }): Promise<{ stream: Readable }>;
+  deleteObject?(input: { objectKey: string; signal?: AbortSignal }): Promise<void>;
 }
 
 export interface CreateRunLogStoreOptions {
@@ -51,20 +56,37 @@ export interface DurableRunLogStoreOptions extends CreateRunLogStoreOptions {
   };
 }
 
+export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
+  return value === "s3" || value === "missing" || value === "local_file" || value === "s3_segments" || value === "s3_archive";
+}
+
 export interface RunLogHandle {
   store: RunLogStoreType;
   logRef: string;
   attemptId?: string;
+  initialBytes?: number;
+  initialSequence?: number;
+  initialSourceCursor?: number;
+  /** Exact immutable prefix has a durable source-coverage proof, not just a max cursor. */
+  initialSourcePrefixVerified?: boolean;
 }
 
 export interface RunLogReadOptions {
   offset?: number;
   limitBytes?: number;
+  /** Include the start of the first NDJSON record when reading a log tail. */
+  alignStartToRecord?: boolean;
   signal?: AbortSignal;
+  priority?: ObjectJournalIOPriority;
 }
 
 export interface RunLogReadResult {
   content: string;
+  nextOffset?: number;
+}
+
+interface RunLogByteRange {
+  bytes: Buffer;
   nextOffset?: number;
 }
 
@@ -78,14 +100,41 @@ export interface RunLogFinalizeSummary {
   logRef: string;
 }
 
+export interface RunLogBeginInput {
+  companyId: string;
+  agentId: string;
+  runId: string;
+  // Set only when persisted run lifecycle state proves no earlier attempt
+  // began this log, so no durable prefix can exist to restore. Omitted means
+  // the run may be a retry or recovery and the durable mirror is checked.
+  newRun?: boolean;
+
+  assertWriterAuthority?: () => Promise<void>;
+  previousStore?: RunLogStoreType;
+  signal?: AbortSignal;
+}
+
 export interface RunLogStore {
-  begin(input: { companyId: string; agentId: string; runId: string }): Promise<RunLogHandle>;
+  begin(input: RunLogBeginInput): Promise<RunLogHandle>;
   append(
     handle: RunLogHandle,
-    event: { stream: "stdout" | "stderr" | "system"; chunk: string; ts: string; seq?: number },
+    event: { stream: "stdout" | "stderr" | "system"; chunk: string; ts: string; seq?: number; sourceCursor?: number;
+      /** Caller proved this is ordered canonical output or a non-native diagnostic. */
+      preservesSourceCoverage?: boolean },
   ): Promise<number>;
-  finalize(handle: RunLogHandle): Promise<RunLogFinalizeSummary>;
+  enqueue?(
+    handle: RunLogHandle,
+    event: Parameters<RunLogStore["append"]>[1],
+  ): Promise<{ committed: Promise<number> }>;
+  flush?(handle: RunLogHandle): Promise<void>;
+  /** Record the caller's complete ordered source-prefix proof without changing log bytes. */
+  recordVerifiedSourcePrefix?(handle: RunLogHandle, sourceCursor: number): Promise<void>;
+  finalize(handle: RunLogHandle, options?: { computeDigest?: boolean }): Promise<RunLogFinalizeSummary>;
   read(handle: RunLogHandle, opts?: RunLogReadOptions): Promise<RunLogReadResult>;
+  remove?(handle: RunLogHandle, signal?: AbortSignal): Promise<void>;
+  // Optional so existing fakes/fixtures keep compiling: uploads every dirty
+  // in-flight mirror immediately (graceful-shutdown path). No-op when the
+  // in-flight mirror is not enabled.
   flushInflightMirrors?(): Promise<void>;
 }
 
@@ -170,9 +219,14 @@ export async function readGunzipRange(
   offset: number,
   limitBytes: number,
 ): Promise<RunLogReadResult> {
+  const { bytes, nextOffset } = await readGunzipBytes(source, offset, limitBytes);
+  return { content: bytes.toString("utf8"), nextOffset };
+}
+
+async function readGunzipBytes(source: Readable, offset: number, limitBytes: number): Promise<RunLogByteRange> {
   if (limitBytes <= 0) {
     source.destroy();
-    return { content: "", nextOffset: offset };
+    return { bytes: Buffer.alloc(0), nextOffset: offset };
   }
 
   let skipped = 0; // uncompressed bytes discarded so far (up to offset)
@@ -231,9 +285,9 @@ export async function readGunzipRange(
     source.pipe(gunzip);
   });
 
-  const content = Buffer.concat(chunks).toString("utf8");
+  const bytes = Buffer.concat(chunks);
   const nextOffset = hasMore ? offset + collected : undefined;
-  return { content, nextOffset };
+  return { bytes, nextOffset };
 }
 
 /**
@@ -243,9 +297,9 @@ export async function readGunzipRange(
  * upload).
  */
 export async function gzipFileToGz(srcAbs: string, destAbs: string): Promise<void> {
-  const tmpAbs = `${destAbs}.tmp`;
+  const tmpAbs = `${destAbs}.${randomUUID()}.tmp`;
   try {
-    await pipeline(createReadStream(srcAbs), createGzip(), createWriteStream(tmpAbs));
+    await pipeline(createReadStream(srcAbs), createGzip(), createWriteStream(tmpAbs, { flags: "wx", mode: 0o600 }));
     await fs.rename(tmpAbs, destAbs);
   } catch (err) {
     await fs.unlink(tmpAbs).catch(() => undefined);
@@ -254,14 +308,16 @@ export async function gzipFileToGz(srcAbs: string, destAbs: string): Promise<voi
 }
 
 async function gunzipFileToRaw(srcAbs: string, destAbs: string): Promise<void> {
-  const tmpAbs = `${destAbs}.tmp`;
+  const tmpAbs = `${destAbs}.${randomUUID()}.tmp`;
   try {
     await pipeline(createReadStream(srcAbs), createGunzip(), createWriteStream(tmpAbs, { flags: "wx", mode: 0o600 }));
-    await fs.rename(tmpAbs, destAbs);
-    await fs.unlink(srcAbs);
-  } catch (err) {
-    await fs.unlink(tmpAbs).catch(() => undefined);
-    throw err;
+    await fs.link(tmpAbs, destAbs);
+    await fs.rm(srcAbs, { force: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" && !(code === "ENOENT" && await fs.stat(destAbs).catch(() => null))) throw error;
+  } finally {
+    await fs.rm(tmpAbs, { force: true });
   }
 }
 
@@ -434,6 +490,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
   // Close append admission per handle at finalize, then drain accepted disk
   // writes before hashing/compressing. A later retry can reuse the same logRef.
   const closingHandles = new WeakSet<RunLogHandle>();
+  const abandonedHandles = new WeakSet<RunLogHandle>();
   const pendingAppends = new WeakMap<RunLogHandle, Set<Promise<void>>>();
   const appendAfterFinalizeWarned = new WeakSet<RunLogHandle>();
 
@@ -459,31 +516,32 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     return seeded;
   }
 
-  async function readFileRange(filePath: string, offset: number, limitBytes: number, signal?: AbortSignal): Promise<RunLogReadResult> {
+  async function readLocalRange(
+    filePath: string,
+    offset: number,
+    limitBytes: number,
+    signal?: AbortSignal,
+  ): Promise<RunLogByteRange | null> {
     signal?.throwIfAborted();
-    const stat = await fs.stat(filePath).catch(() => null);
-    if (!stat) throw notFound("Run log not found");
-
-    const start = Math.max(0, Math.min(offset, stat.size));
-    const end = Math.max(start, Math.min(start + limitBytes - 1, stat.size - 1));
-
-    if (start > end) {
-      return { content: "", nextOffset: start };
-    }
-
+    const start = Math.max(0, offset);
+    // Read one extra byte to discover whether another page exists. A single
+    // abortable stream avoids an uncancellable stat before opening the file.
     const chunks: Buffer[] = [];
-    await new Promise<void>((resolve, reject) => {
-      const stream = attachAbortSignal(createReadStream(filePath, { start, end }), signal);
-      stream.on("data", (chunk) => {
+    try {
+      const stream = createReadStream(filePath, { start, end: start + limitBytes, signal });
+      for await (const chunk of stream) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      });
-      stream.on("error", reject);
-      stream.on("end", () => resolve());
-    });
-
-    const content = Buffer.concat(chunks).toString("utf8");
-    const nextOffset = end + 1 < stat.size ? end + 1 : undefined;
-    return { content, nextOffset };
+      }
+    } catch (err) {
+      signal?.throwIfAborted();
+      // A missing file, including deletion before open, falls back to S3.
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+      throw err;
+    }
+    signal?.throwIfAborted();
+    const bytes = Buffer.concat(chunks);
+    const nextOffset = bytes.length > limitBytes ? start + limitBytes : undefined;
+    return { bytes: bytes.subarray(0, limitBytes), nextOffset };
   }
 
   async function readS3Range(
@@ -491,7 +549,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     offset: number,
     limitBytes: number,
     signal?: AbortSignal,
-  ): Promise<RunLogReadResult> {
+  ): Promise<RunLogByteRange> {
     signal?.throwIfAborted();
     if (!s3) throw notFound("Run log not found");
     const objectKey = s3Key(logRef);
@@ -502,7 +560,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     const total = head.contentLength ?? 0;
     const start = Math.max(0, Math.min(offset, total));
     const end = Math.min(start + limitBytes - 1, total - 1);
-    if (total === 0 || start > end) return { content: "", nextOffset: start < total ? start : undefined };
+    if (total === 0 || start > end) return { bytes: Buffer.alloc(0), nextOffset: start < total ? start : undefined };
 
     const result = await s3.provider.getObject({ objectKey, range: { start, end }, signal });
     signal?.throwIfAborted();
@@ -512,20 +570,8 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     signal?.throwIfAborted();
-    const content = Buffer.concat(chunks).toString("utf8");
-    return { content, nextOffset: end + 1 < total ? end + 1 : undefined };
-  }
-
-  /**
-   * Range-read a gzip-compressed log file. offset/limitBytes semantics are over
-   * the UNCOMPRESSED byte stream (identical to readFileRange). Delegates to the
-   * shared `readGunzipRange`, which the S3 read path also reuses.
-   */
-  async function readGzipRange(filePath: string, offset: number, limitBytes: number, signal?: AbortSignal): Promise<RunLogReadResult> {
-    signal?.throwIfAborted();
-    const exists = await fs.stat(filePath).catch(() => null);
-    if (!exists) throw notFound("Run log not found");
-    return readGunzipRange(attachAbortSignal(createReadStream(filePath), signal), offset, limitBytes);
+    const nextOffset = end + 1 < total ? end + 1 : undefined;
+    return { bytes: Buffer.concat(chunks), nextOffset };
   }
 
   /**
@@ -536,26 +582,23 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
    *  - `.ndjson.gz` ref → try raw `.ndjson` (gzip-failure fallback)
    * Returns null when no local copy exists so the durable reader can try S3.
    */
-  async function resolveReadTarget(logRef: string): Promise<{ absPath: string; compressed: boolean } | null> {
-    const absPath = resolveWithin(basePath, logRef);
-    if (await fs.stat(absPath).catch(() => null)) {
-      return { absPath, compressed: logRef.endsWith(".gz") };
-    }
-
-    if (logRef.endsWith(".ndjson")) {
-      const gzRef = `${logRef}.gz`;
-      const gzAbs = resolveWithin(basePath, gzRef);
-      if (await fs.stat(gzAbs).catch(() => null)) {
-        return { absPath: gzAbs, compressed: true };
-      }
-    } else if (logRef.endsWith(".ndjson.gz")) {
-      const rawRef = logRef.slice(0, -".gz".length);
-      const rawAbs = resolveWithin(basePath, rawRef);
-      if (await fs.stat(rawAbs).catch(() => null)) {
-        return { absPath: rawAbs, compressed: false };
+  async function readLocalLog(logRef: string, start: number, length: number, signal?: AbortSignal) {
+    const candidates = [logRef];
+    if (logRef.endsWith(".ndjson")) candidates.push(`${logRef}.gz`);
+    if (logRef.endsWith(".ndjson.gz")) candidates.push(logRef.slice(0, -3));
+    for (const candidate of candidates) {
+      const file = resolveWithin(basePath, candidate);
+      if (candidate.endsWith(".gz")) {
+        try {
+          return await readGunzipBytes(createReadStream(file, { signal }), start, length);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      } else {
+        const range = await readLocalRange(file, start, length, signal);
+        if (range) return range;
       }
     }
-
     return null;
   }
 
@@ -575,7 +618,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         // A retry may reopen a previously finalized run. Restore the compressed
         // prefix before appending so every attempt remains in chronological order.
         await gunzipFileToRaw(gzPath, absPath);
-      } else if (!rawExists && s3) {
+      } else if (!rawExists && s3 && input.newRun !== true) {
         const head = await s3.provider.headObject({ objectKey: s3Key(relPath) });
         if (head.exists) {
           const temporary = `${absPath}.${randomUUID()}.restore`;
@@ -662,16 +705,20 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         return { bytes: 0, compressed: false, logRef: handle.logRef };
       }
       const pending = pendingAppends.get(handle);
+      if (abandonedHandles.has(handle)) return { bytes: null, sha256: null, compressed: false, logRef: handle.logRef };
       if (pending?.size) {
         let timer: NodeJS.Timeout | undefined;
         const drained = await Promise.race([
           Promise.all([...pending]).then(() => true),
           new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(false), 5_000);
+            timer = setTimeout(() => resolve(false), 3_000);
+            timer.unref?.();
           }),
         ]);
         if (timer) clearTimeout(timer);
         if (!drained) {
+          abandonedHandles.add(handle);
+          logger.warn({ logRef: handle.logRef }, "run-log: pending writes did not settle; final size and hash are unknown");
           void retireInflightMirror(handle.logRef).catch(() => undefined);
           return { bytes: null, sha256: null, compressed: false, logRef: handle.logRef };
         }
@@ -743,34 +790,53 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
 
     async read(handle, opts) {
       opts?.signal?.throwIfAborted();
-      const offset = opts?.offset ?? 0;
+      const offset = Math.max(0, opts?.offset ?? 0);
       const limitBytes = opts?.limitBytes ?? 256_000;
+      if (handle.store !== "local_file" && handle.store !== "s3") throw notFound("Run log not found");
+      const readRange = async (start: number, length: number) => {
+        if (handle.store === "s3") {
+          if (!s3Reader) throw notFound("Run log not found");
+          const { stream } = await s3Reader.getObject({ objectKey: handle.logRef, signal: opts?.signal });
+          return readGunzipBytes(attachAbortSignal(stream, opts?.signal), start, length);
+        }
+        return await readLocalLog(handle.logRef, start, length, opts?.signal)
+          ?? await readS3Range(handle.logRef.replace(/\.gz$/, ""), start, length, opts?.signal);
+      };
+      const result = await readRange(offset, limitBytes);
+      if (!opts?.alignStartToRecord || offset === 0 || result.bytes.length === 0) {
+        return { content: result.bytes.toString("utf8"), nextOffset: result.nextOffset };
+      }
+      // Walk back only to the preceding record boundary. Keep bytes intact
+      // until decoding so a tail beginning inside UTF-8 text is not corrupted.
+      const parts = [result.bytes];
+      let before = offset;
+      while (before > 0) {
+        const start = Math.max(0, before - 32_000);
+        const prefix = await readRange(start, before - start);
+        if (prefix.bytes.length !== before - start) throw new Error("Run log changed while reading its tail");
+        const boundary = prefix.bytes.lastIndexOf(10);
+        parts.unshift(prefix.bytes.subarray(boundary + 1));
+        if (boundary >= 0) break;
+        before = start;
+      }
+      return {
+        content: Buffer.concat(parts).toString("utf8"),
+        nextOffset: result.nextOffset ?? offset + result.bytes.length,
+      };
+    },
 
-      // Cold archive handles contain gzip data and retain the fork's full-key
-      // lookup. The durable mirror below stores plain ndjson under the run ref.
+    async remove(handle, signal) {
       if (handle.store === "s3") {
-        if (!s3Reader) throw notFound("Run log not found");
-        const { stream } = await s3Reader.getObject({ objectKey: handle.logRef, signal: opts?.signal });
-        opts?.signal?.throwIfAborted();
-        return readGunzipRange(attachAbortSignal(stream, opts?.signal), offset, limitBytes);
+        if (!s3Reader?.deleteObject) throw new Error("Cold run log removal is unavailable");
+        await s3Reader.deleteObject({ objectKey: handle.logRef, signal });
+        return;
       }
-
-      if (handle.store === "missing") throw notFound("Run log not found");
-      if (handle.store !== "local_file") throw notFound("Run log not found");
-
-      const target = await resolveReadTarget(handle.logRef);
-      if (target) {
-        return target.compressed
-          ? readGzipRange(target.absPath, offset, limitBytes, opts?.signal)
-          : readFileRange(target.absPath, offset, limitBytes, opts?.signal);
-      }
-      if (!s3) throw notFound("Run log not found");
-      // Finalized local logs may point at .ndjson.gz, while the transparent
-      // durable mirror remains the original uncompressed .ndjson object.
-      const rawRef = handle.logRef.endsWith(".ndjson.gz")
-        ? handle.logRef.slice(0, -".gz".length)
-        : handle.logRef;
-      return readS3Range(rawRef, offset, limitBytes, opts?.signal);
+      if (handle.store !== "local_file") throw new Error("Invalid local run log backend");
+      signal?.throwIfAborted();
+      await retireInflightMirror(handle.logRef);
+      await fs.rm(resolveWithin(basePath, handle.logRef), { force: true });
+      await fs.rm(resolveWithin(basePath, `${handle.logRef}.gz`), { force: true });
+      if (s3) await s3.provider.deleteObject({ objectKey: s3Key(handle.logRef), signal, allVersions: true });
     },
 
     async flushInflightMirrors() {
@@ -809,7 +875,12 @@ export function createLocalFileRunLogStore(
   return createDurableRunLogStore({ basePath, ...options });
 }
 
-function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
+// Build the run-log S3 mirror from dedicated RUN_LOG_S3_* env. Deliberately
+// separate from PAPERCLIP_STORAGE_PROVIDER so enabling durable run logs does
+// NOT redirect the product's workspace/file storage (smaller blast radius).
+// Unset RUN_LOG_S3_BUCKET -> no mirror -> local-only (safe degrade). Creds come
+// from the standard AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY chain.
+export function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
   const bucket = process.env.RUN_LOG_S3_BUCKET?.trim();
   if (!bucket) return undefined;
   const provider = createS3StorageProvider({
@@ -829,6 +900,63 @@ function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
   };
 }
 
+export function runLogBaseRef(handle: RunLogHandle): string {
+  const ref = handle.store === "s3" ? handle.logRef.replace(/^([^/]+)\/run-logs\//, "$1/") : handle.logRef;
+  const base = ["local_file", "missing", "s3"].includes(handle.store) ? ref.replace(/\.ndjson(?:\.gz)?$/, "") : ref.replace(/\.archive$/, "");
+  if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(base) || base.split("/").some(part => part === "." || part === "..")) throw new Error("Invalid run log reference");
+  if (handle.store === "s3" && handle.logRef !== base.replace("/", "/run-logs/") + ".ndjson.gz") throw new Error("Invalid cold run log reference");
+  return base;
+}
+
+export function composeRunLogStore(local: RunLogStore, external: RunLogStore | null): RunLogStore {
+  const writer = external ?? local;
+  function writable(handle: RunLogHandle) {
+    if (handle.store === "s3_archive" || handle.store === "s3" || handle.store === "missing") throw new Error("Historical run log archives are read-only");
+    if (handle.store === "local_file") return local;
+    if (!external) throw new Error("Object run log storage is not configured");
+    return external;
+  }
+  return {
+    begin: input => {
+      if (input.previousStore === "s3_archive" || input.previousStore === "s3" || input.previousStore === "missing") throw new Error("Historical run log archives are read-only");
+      if (input.previousStore === "local_file") return local.begin(input);
+      if (input.previousStore === "s3_segments") {
+        if (!external) throw new Error("Object run log storage is not configured");
+        return external.begin(input);
+      }
+      return writer.begin(input);
+    },
+    append: (handle, event) => writable(handle).append(handle, event),
+    enqueue: (handle, event) => {
+      const store = writable(handle);
+      return store.enqueue?.(handle, event) ?? Promise.resolve({ committed: store.append(handle, event) });
+    },
+    flush: async handle => { await writable(handle).flush?.(handle); },
+    recordVerifiedSourcePrefix: async (handle, cursor) => { await writable(handle).recordVerifiedSourcePrefix?.(handle, cursor); },
+    finalize: (handle, options) => writable(handle).finalize(handle, options),
+    read: (handle, opts) => {
+      if (handle.store === "s3_segments" || handle.store === "s3_archive") {
+        if (!external) throw new Error("Object run log storage is not configured");
+        return external.read(handle, opts);
+      }
+      return local.read(handle, opts);
+    },
+    remove: async (handle, signal) => {
+      if (!local.remove) throw new Error("Run log removal is unavailable");
+      const base = runLogBaseRef(handle);
+      if (handle.store === "s3") await local.remove(handle, signal);
+      if (external?.remove) {
+        await external.remove({ store: "s3_segments", logRef: base }, signal);
+        await external.remove({ store: "s3_archive", logRef: `${base}.archive` }, signal);
+      } else if (handle.store === "s3_segments" || handle.store === "s3_archive") {
+        throw new Error("Object run log storage is not configured");
+      }
+      await local.remove({ store: "local_file", logRef: `${base}.ndjson` }, signal);
+    },
+    flushInflightMirrors: async () => { await Promise.all([local.flushInflightMirrors?.(), external?.flushInflightMirrors?.()]); },
+  };
+}
+
 let cachedStore: RunLogStore | null = null;
 
 export function getRunLogStore() {
@@ -837,25 +965,104 @@ export function getRunLogStore() {
   // s3Reader defers provider resolution to read time, so a local_disk-only
   // instance never eagerly builds an S3 client, and archived (s3-tier) runs are
   // still transparently readable when object storage is configured.
-  cachedStore = createDurableRunLogStore({
+  const local = createDurableRunLogStore({
     basePath,
     s3: resolveRunLogS3(),
     s3Reader: {
+      async deleteObject(input) {
+        const store = getRunLogArchiveObjectStore();
+        const metadata = await store?.find(input.objectKey);
+        if (store && metadata) await store.delete(metadata, { signal: input.signal, allVersions: true });
+        else await getRunLogArchiveStorageProvider().deleteObject({ ...input, allVersions: true });
+      },
       async getObject(input) {
         const objectStore = getRunLogArchiveObjectStore();
         const metadata = await objectStore?.find(input.objectKey);
         if (objectStore?.shared) {
           if (!metadata) throw notFound("Run log not found");
-          const stream = await objectStore.get(metadata);
+          const stream = await objectStore.get(metadata, input.signal);
           return { stream: attachAbortSignal(stream, input.signal) };
         }
         return getRunLogArchiveStorageProvider().getObject({ objectKey: input.objectKey, signal: input.signal });
       },
     },
   });
+  const s3 = resolveRunEvidenceStorage();
+  const external = s3 ? createObjectRunLogStore({
+    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    assertWriterAuthority: async input => {
+      if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
+      await input.assertWriterAuthority();
+    },
+  }) : null;
+  cachedStore = composeRunLogStore(local, external);
   return cachedStore;
 }
 
 export async function flushInFlightRunLogMirrors(): Promise<void> {
   await cachedStore?.flushInflightMirrors?.();
+}
+
+
+export async function openLegacyRunLogForMigration(logRef: string, options: { requireCanonicalLocalFile?: boolean } = {}) {
+  const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
+  const base = options.requireCanonicalLocalFile ? await fs.realpath(basePath) : basePath;
+  const requested = resolveWithin(base, logRef);
+  let file = requested;
+  if (logRef.endsWith(".ndjson") || logRef.endsWith(".ndjson.gz")) {
+    try { await fs.lstat(requested); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      file = logRef.endsWith(".gz") ? requested.slice(0, -3) : `${requested}.gz`;
+    }
+  }
+  const compressed = file.endsWith(".gz");
+  const sourceStream = (source: Readable) => compressed ? connectStreams(source, createGunzip(), () => {}) : source;
+  async function assertSameSource() {
+    if (requested !== file && await fs.lstat(requested).then(() => true, error => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    })) throw new Error("legacy_log_source_changed");
+  }
+  if (options.requireCanonicalLocalFile) {
+    if (await fs.realpath(file) !== file) throw new Error("native_log_archive_source_alias");
+    const descriptor = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stat = await descriptor.stat();
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error("native_log_archive_source_not_private");
+      return {
+        stream: sourceStream(descriptor.createReadStream({ highWaterMark: 4 * 1024 * 1024 })), bytes: compressed ? undefined : stat.size, source: "local" as const,
+        async assertUnchanged() {
+          await assertSameSource();
+          const current = await fs.lstat(file);
+          if (await fs.realpath(file) !== file || !current.isFile() || current.nlink !== 1
+            || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size
+            || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs)
+            throw new Error("legacy_log_source_changed");
+        },
+      };
+    } catch (error) { await descriptor.close(); throw error; }
+  }
+  try {
+    const stat = await fs.stat(file);
+    if (!stat.isFile()) throw new Error("Legacy run log is not a regular file");
+    return {
+      stream: sourceStream(createReadStream(file)), bytes: compressed ? undefined : stat.size, source: "local" as const,
+      async assertUnchanged() {
+        await assertSameSource();
+        const current = await fs.stat(file);
+        if (current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size ||
+          current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) {
+          throw new Error("legacy_log_source_changed");
+        }
+      },
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const config = resolveRunLogS3();
+  if (!config) throw notFound("Legacy run log not found");
+  const key = `${config.keyPrefix?.replace(/\/+$/, "") || "run-logs"}/${logRef.replace(/\.ndjson\.gz$/, ".ndjson")}`;
+  const object = await config.provider.getObject({ objectKey: key, signal: AbortSignal.timeout(30_000) });
+  return { stream: object.stream, bytes: object.contentLength, source: "mirror" as const };
 }

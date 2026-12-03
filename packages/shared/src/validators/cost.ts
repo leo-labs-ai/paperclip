@@ -38,7 +38,7 @@ export const createCostEventSchema = costEventFields
 /** Internal service receipts; the public reporting endpoint retains its required agent. */
 export const createServiceCostEventSchema = costEventFields.extend({
   agentId: z.string().uuid().nullable(),
-  usageKind: z.enum(["decision", "fast_response", "prompt_injection"]),
+  usageKind: z.enum(["decision", "fast_response", "prompt_injection", "responsibility_summary"]),
   responsibleUserId: z.string().nullable(),
 }).transform(value => ({ ...value, biller: value.biller ?? value.provider }));
 

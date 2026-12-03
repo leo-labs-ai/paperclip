@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
-import { asString, runChildProcess } from "@paperclipai/adapter-utils/server-utils";
+import { asString, runChildProcess, sanitizeInheritedPaperclipEnv } from "@paperclipai/adapter-utils/server-utils";
 
 const MODELS_CACHE_TTL_MS = 5 * 60_000;
 const MODELS_CACHE_STALE_TTL_MS = 24 * 60 * 60_000;
@@ -208,7 +208,7 @@ export async function discoverPiModels(input: {
   const command = resolvePiCommand(input.command);
   const cwd = asString(input.cwd, process.cwd());
   const env = normalizeEnv(input.env);
-  const runtimeEnv = normalizeEnv({ ...process.env, ...env });
+  const runtimeEnv = normalizeEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env });
   return runPiModelDiscovery(command, cwd, runtimeEnv);
 }
 
@@ -232,8 +232,12 @@ export async function discoverPiModelsCached(input: {
   const cwd = asString(input.cwd, process.cwd());
   const env = normalizeEnv(input.env);
   const discoveryEnv = discoveryEnvironment(env);
-  const runtimeEnv = normalizeEnv({ ...process.env, ...discoveryEnv });
-  const key = discoveryCacheKey(command, cwd, runtimeEnv);
+  const runtimeEnv = normalizeEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...discoveryEnv });
+  // A changed host provider registry invalidates discovery. Keep its contents
+  // in the hashed cache identity, not in the child process's inherited env.
+  const registry = discoveryEnv.PAPERCLIP_PI_PROVIDERS ?? process.env.PAPERCLIP_PI_PROVIDERS;
+  const key = discoveryCacheKey(command, cwd, registry === undefined
+    ? runtimeEnv : { ...runtimeEnv, PAPERCLIP_PI_PROVIDERS: registry });
   const now = Date.now();
   pruneExpiredDiscoveryCache(now);
   const cached = discoveryCache.get(key);
@@ -343,7 +347,7 @@ export async function ensurePiModelConfiguredAndAvailable(input: {
 
   // Answer from the static Pi agent config when it already lists the model;
   // no child process needed.
-  const fileEnv = normalizeEnv({ ...process.env, ...normalizeEnv(input.env) });
+  const fileEnv = normalizeEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...normalizeEnv(input.env) });
   const fileModels = await readPiModelsFromAgentConfig(fileEnv);
   if (fileModels?.some((entry) => entry.id === model)) return fileModels;
 
@@ -468,7 +472,7 @@ export async function validatePiModelForPersistence(input: {
   const model = asString(input.model, "").trim();
   if (!model) return { status: "unverified", reason: "no model configured" };
 
-  const fileEnv = normalizeEnv({ ...process.env, ...normalizeEnv(input.env) });
+  const fileEnv = normalizeEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...normalizeEnv(input.env) });
   const fileModels = await readPiModelsFromAgentConfig(fileEnv);
   if (fileModels?.some((entry) => entry.id === model)) return { status: "valid" };
 

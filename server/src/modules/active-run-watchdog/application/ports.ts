@@ -13,6 +13,7 @@ import type {
 
 export type FindCandidateSilentRunsInput = {
   companyId?: string;
+  runId?: string;
   suspicionBefore: Date;
   issueCreatedAtGte?: Date | null;
 };
@@ -55,15 +56,9 @@ export interface WatchdogRunReader {
   findRunForCompany(companyId: string, runId: string): Promise<RunSnapshot | null>;
   isRuntimeSettlementPending(companyId: string, runId: string): Promise<boolean>;
   findLatestDecision(companyId: string, runId: string, now: Date): Promise<FindLatestDecisionResult>;
+  findLatestDecisions(companyId: string, runIds: readonly string[], now: Date): Promise<Map<string, FindLatestDecisionResult>>;
   findOpenStaleRunEvaluation(companyId: string, runId: string): Promise<EvaluationIssueSnapshot | null>;
-  /**
-   * Fork: batched forms of the two reads above, keyed by run id, so list
-   * endpoints (live-run lists) issue a bounded number of queries per page
-   * instead of two per run. Runs absent from the map have no decision /
-   * evaluation.
-   */
-  findLatestDecisions(companyId: string, runIds: string[], now: Date): Promise<Map<string, FindLatestDecisionResult>>;
-  findOpenStaleRunEvaluations(companyId: string, runIds: string[]): Promise<Map<string, EvaluationIssueSnapshot>>;
+  findOpenStaleRunEvaluations(companyId: string, runIds: readonly string[]): Promise<Map<string, EvaluationIssueSnapshot>>;
   findLatestSameRunTerminalEvidence(
     companyId: string,
     input: FindLatestSameRunTerminalEvidenceInput,

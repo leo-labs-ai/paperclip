@@ -1,12 +1,3 @@
-/**
- * `account.issuer` history. Migration 0237 added it NOT NULL for Better Auth
- * 1.7.0–1.7.2, with a total backfill (a row the UPDATE misses aborts the
- * upgrade). Better Auth 1.7.3 dropped the field and no longer writes it, so
- * 0287 relaxes the constraint and drops the unique index; otherwise every
- * sign-up fails. This suite rewinds both migrations, seeds pre-upgrade rows,
- * and re-applies them.
- */
-
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { getTableConfig } from "drizzle-orm/pg-core";
@@ -19,16 +10,9 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./test-embedded-postgres.js";
 
-const MIGRATION_FILES = [
-  "0237_better_auth_account_issuer.sql",
-  "0382_better_auth_account_issuer_nullable.sql",
-];
+const MIGRATION_FILE = "0237_better_auth_account_issuer.sql";
 const UNIQUE_INDEX = "account_issuer_account_id_uq";
 
-// Better Auth's own issuer helpers: `createLocalAccountIssuer("credential")`
-// for email/password and `createOAuthAccountIssuer(providerId)` for a social
-// provider that declares no issuer of its own. Sign-in looks the credential
-// account up by this exact value.
 const CREDENTIAL_ISSUER = "local:credential";
 const OAUTH_ISSUER_PREFIX = "local:oauth:";
 
@@ -44,18 +28,32 @@ async function migrationHash(file: string) {
   return createHash("sha256").update(content).digest("hex");
 }
 
+async function applySqlMigration(sql: postgres.Sql, file: string) {
+  const content = await fs.promises.readFile(new URL(`./migrations/${file}`, import.meta.url), "utf8");
+  await sql.begin(async (transaction) => {
+    for (const statement of content.split("--> statement-breakpoint")) {
+      if (statement.trim()) await transaction.unsafe(statement);
+    }
+  });
+}
+
 describe("account issuer schema", () => {
-  it("keeps issuer only as a nullable legacy column with no unique index", () => {
-    // Better Auth 1.7.3+ never writes issuer; a NOT NULL column rejects sign-up.
+  it("keeps issuer nullable and identifies accounts by provider and account ID", () => {
     const config = getTableConfig(authAccounts);
     const issuer = config.columns.find((column) => column.name === "issuer");
     expect(issuer).toBeDefined();
     expect(issuer?.notNull).toBe(false);
-    expect(config.indexes.find((index) => index.config.name === UNIQUE_INDEX)).toBeUndefined();
+
+    const unique = config.indexes.find((index) => index.config.name === "account_provider_account_id_uq");
+    expect(unique?.config.unique).toBe(true);
+    expect(unique?.config.columns.map((column) => (column as { name: string }).name)).toEqual([
+      "provider_id",
+      "account_id",
+    ]);
   });
 });
 
-describeEmbeddedPostgres("account issuer migration", () => {
+describeEmbeddedPostgres("historical issuer migration and patched provider identity upgrade", () => {
   // Reverse registration order, one at a time. The raw `postgres` client is not
   // registered with the module's client registry, so the cluster teardown does
   // not close it. Stopping the cluster while that client is still draining kills
@@ -66,16 +64,13 @@ describeEmbeddedPostgres("account issuer migration", () => {
     }
   });
 
-  it("backfills pre-upgrade rows, then relaxes issuer for Better Auth 1.7.3+", async () => {
+  it("backfills every pre-upgrade row before the column goes NOT NULL", async () => {
     const database = await startEmbeddedPostgresTestDatabase("paperclip-account-issuer-");
     cleanups.push(database.cleanup);
     const sql = postgres(database.connectionString, { max: 1 });
     cleanups.push(async () => sql.end());
 
-    // Rewind to the pre-upgrade shape: no issuer column, no unique index.
-    for (const file of MIGRATION_FILES) {
-      await sql`DELETE FROM "drizzle"."__drizzle_migrations" WHERE "hash" = ${await migrationHash(file)}`;
-    }
+    await sql`DROP INDEX IF EXISTS "account_provider_account_id_uq"`;
     await sql`DROP INDEX IF EXISTS ${sql(UNIQUE_INDEX)}`;
     await sql`ALTER TABLE "account" DROP COLUMN IF EXISTS "issuer"`;
 
@@ -100,7 +95,7 @@ describeEmbeddedPostgres("account issuer migration", () => {
         (${googleAccountId}, 'google-subject-1', 'google', ${socialUserId}, NULL, now(), now())
     `;
 
-    await applyPendingMigrations(database.connectionString);
+    await applySqlMigration(sql, MIGRATION_FILE);
 
     const rows = await sql<{ id: string; issuer: string }[]>`
       SELECT "id", "issuer" FROM "account" ORDER BY "id"
@@ -116,30 +111,51 @@ describeEmbeddedPostgres("account issuer migration", () => {
       SELECT "is_nullable" FROM "information_schema"."columns"
       WHERE "table_name" = 'account' AND "column_name" = 'issuer'
     `;
-    expect(issuerColumn?.is_nullable).toBe("YES");
+    expect(issuerColumn?.is_nullable).toBe("NO");
 
     const indexes = await sql<{ indexname: string }[]>`
       SELECT "indexname" FROM "pg_indexes"
       WHERE "tablename" = 'account' AND "indexname" = ${UNIQUE_INDEX}
     `;
-    expect(indexes).toHaveLength(0);
+    expect(indexes).toHaveLength(1);
 
-    // Better Auth 1.7.3+ inserts accounts without an issuer.
+    // The restored index rejects a second account under the same key.
+    await expect(
+      sql`
+        INSERT INTO "account"
+          ("id", "issuer", "account_id", "provider_id", "user_id", "created_at", "updated_at")
+        VALUES (${`account-${randomUUID()}`}, ${CREDENTIAL_ISSUER}, ${credentialUserId}, 'credential', ${credentialUserId}, now(), now())
+      `,
+    ).rejects.toMatchObject({ code: "23505", constraint_name: UNIQUE_INDEX });
+
+    await applySqlMigration(sql, "0382_better_auth_account_issuer_nullable.sql");
+    await sql`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${await migrationHash("0473_better_auth_account_identity.sql")}`;
+    await applyPendingMigrations(database.connectionString);
+    const preserved = await sql`SELECT "id", "issuer" FROM "account" ORDER BY "id"`;
+    expect(preserved).toEqual(rows);
+    const [nullable] = await sql`
+      SELECT "is_nullable" FROM "information_schema"."columns"
+      WHERE "table_schema" = 'public' AND "table_name" = 'account' AND "column_name" = 'issuer'
+    `;
+    expect(nullable?.is_nullable).toBe("YES");
+    await expect(sql`
+      INSERT INTO "account" ("id", "account_id", "provider_id", "user_id", "created_at", "updated_at")
+      VALUES (${randomUUID()}, ${credentialUserId}, 'credential', ${credentialUserId}, now(), now())
+    `).rejects.toMatchObject({ code: "23505", constraint_name: "account_provider_account_id_uq" });
     await sql`
-      INSERT INTO "account"
-        ("id", "account_id", "provider_id", "user_id", "created_at", "updated_at")
-      VALUES (${`account-${randomUUID()}`}, 'github-subject-2', 'github', ${socialUserId}, now(), now())
+      INSERT INTO "account" ("id", "account_id", "provider_id", "user_id", "created_at", "updated_at")
+      VALUES (${randomUUID()}, 'new-subject', 'credential', ${credentialUserId}, now(), now())
     `;
   }, 30_000);
-
   it("refuses to drop the issuer index while (provider_id, account_id) pairs collide", async () => {
     const database = await startEmbeddedPostgresTestDatabase("paperclip-account-issuer-dup-");
     cleanups.push(database.cleanup);
     const sql = postgres(database.connectionString, { max: 1 });
     cleanups.push(async () => sql.end());
 
-    // Rewind only 0287 and restore the 1.7.2 shape it relaxes.
-    await sql`DELETE FROM "drizzle"."__drizzle_migrations" WHERE "hash" = ${await migrationHash(MIGRATION_FILES[1]!)}`;
+    // Rewind only 0382 and restore the 1.7.2 shape it relaxes.
+    await sql`DROP INDEX "account_provider_account_id_uq"`;
+    await sql`DELETE FROM "drizzle"."__drizzle_migrations" WHERE "hash" = ${await migrationHash("0382_better_auth_account_issuer_nullable.sql")}`;
     await sql`CREATE UNIQUE INDEX IF NOT EXISTS ${sql(UNIQUE_INDEX)} ON "account" ("issuer", "account_id")`;
 
     const userId = `user-${randomUUID()}`;
@@ -162,5 +178,33 @@ describeEmbeddedPostgres("account issuer migration", () => {
       WHERE "tablename" = 'account' AND "indexname" = ${UNIQUE_INDEX}
     `;
     expect(indexes).toHaveLength(1);
+  }, 30_000);
+});
+
+describeEmbeddedPostgres("provider identity migration with duplicate legacy keys", () => {
+  it("rejects ambiguous provider/account keys without changing legacy rows", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("paperclip-account-duplicates-");
+    const sql = postgres(database.connectionString, { max: 1 });
+    try {
+      await sql`DROP INDEX "account_provider_account_id_uq"`;
+      await sql`ALTER TABLE "account" ALTER COLUMN "issuer" SET NOT NULL`;
+      await sql`CREATE UNIQUE INDEX "account_issuer_account_id_uq" ON "account" ("issuer", "account_id")`;
+      const userId = randomUUID();
+      await sql`INSERT INTO "user" ("id", "name", "email", "created_at", "updated_at")
+        VALUES (${userId}, 'Legacy User', 'legacy@example.com', now(), now())`;
+      await sql`INSERT INTO "account" ("id", "issuer", "account_id", "provider_id", "user_id", "created_at", "updated_at")
+        VALUES (${randomUUID()}, 'issuer-a', 'same-subject', 'credential', ${userId}, now(), now()),
+               (${randomUUID()}, 'issuer-b', 'same-subject', 'credential', ${userId}, now(), now())`;
+      const before = await sql`SELECT "id", "issuer" FROM "account" ORDER BY "id"`;
+      await expect(applySqlMigration(sql, "0473_better_auth_account_identity.sql"))
+        .rejects.toMatchObject({ code: "23505" });
+      expect(await sql`SELECT "id", "issuer" FROM "account" ORDER BY "id"`).toEqual(before);
+      const [column] = await sql`SELECT "is_nullable" FROM "information_schema"."columns"
+        WHERE "table_schema" = 'public' AND "table_name" = 'account' AND "column_name" = 'issuer'`;
+      expect(column?.is_nullable).toBe("NO");
+    } finally {
+      await sql.end();
+      await database.cleanup();
+    }
   }, 30_000);
 });

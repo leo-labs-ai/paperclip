@@ -94,7 +94,7 @@ index 8e79170aeb13efe8c3c77ccede0cd3a115b5e1b5..0950c3ebaf1f078ec04571feeceeca4c
  
    /* Handlers */
 diff --git a/cjs/src/connection.js b/cjs/src/connection.js
-index 07f6716702ac888215c86ad6e0071aaf55ae519c..86b54d66674d237e073a5207dc26ffa5cb4c6fb1 100644
+index 07f6716702ac888215c86ad6e0071aaf55ae519c..93cd923a071fdf2734b912a545673ccc67c9bbfd 100644
 --- a/cjs/src/connection.js
 +++ b/cjs/src/connection.js
 @@ -133,7 +133,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -123,6 +123,16 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..86b54d66674d237e073a5207dc26ffa5
        return
      }
      x.on('error', error)
+@@ -173,8 +191,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       return write(toBuffer(q))
+         && !q.describeFirst
+         && !q.cursorFn
+-        && sent.length < max_pipeline
+         && (!q.options.onexecute || q.options.onexecute(connection))
++        && sent.length < max_pipeline
+     } catch (error) {
+       sent.length === 0 && write(Sync)
+       errored(error)
 @@ -252,8 +270,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
@@ -149,105 +159,16 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..86b54d66674d237e073a5207dc26ffa5
      chunk = nextWriteTimer = null
      return x
    }
-@@ -425,6 +459,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
-       error(Errors.connection('CONNECTION_DESTROYED', options))
- 
-     clearImmediate(nextWriteTimer)
-+    chunk = nextWriteTimer = null
-     if (socket) {
-       socket.removeListener('data', data)
-       socket.removeListener('connect', connected)
-@@ -438,6 +473,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
-     remaining = 0
-     incomings = null
-     clearImmediate(nextWriteTimer)
-+    chunk = nextWriteTimer = null
-     socket.removeListener('data', data)
-     socket.removeListener('connect', connected)
-     idleTimer.cancel()
-@@ -451,10 +487,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
-       return reconnect()
- 
-     !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
-+    query = results = errorResponse = null
-+    result = new Result()
-+    rows = 0
-+    recordClosedForBackoff(hadError)
-+    onclose(connection, Errors.connection('CONNECTION_CLOSED', options, socket))
-+  }
-+
-+  // PATCH HOM-441 (paperclip): `reconnect()` waits `closedTime + delay`, and
-+  // `closedTime`/`delay`/`options.shared.retries` used to be set here only.
-+  // The pre-connect socket-factory failure branch in `createSocket()` has to
-+  // account for its failed dial the same way -- sharing this function instead
-+  // of repeating the three lines keeps the two paths from drifting -- or
-+  // every re-dial after such a failure fires with zero delay and backoff
-+  // never accumulates.
-+  function recordClosedForBackoff(hadError) {
-     closedTime = performance.now()
-     hadError && options.shared.retries++
-     delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
--    onclose(connection, Errors.connection('CONNECTION_CLOSED', options, socket))
-   }
- 
-   /* Handlers */
-diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..47b0ac697999fba9442d114adbfe180aa1a0df83 100644
---- a/src/connection.js
-+++ b/src/connection.js
-@@ -133,7 +133,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
-         ? (await Promise.resolve(options.socket(options)))
-         : new net.Socket()
-     } catch (e) {
-+      // PATCH HOM-441 (paperclip): pool-slot leak on a pre-connect socket-
-+      // factory rejection. A custom `socket` factory (see the "Custom
-+      // socket" README section) can reject its promise before ever handing
-+      // back a socket -- our own inactivity-timeout factory does this on a
-+      // dial timeout or an OS-level pre-connect error/close. `error(e)`
-+      // alone only rejects whatever query is already queued on this
-+      // connection; it never moves `connection` out of the pool's
-+      // `connecting` queue, because that only happens via the `close`
-+      // listener attached below -- which this catch branch returns from
-+      // before ever reaching. With no real socket to fire that listener,
-+      // the connection is stranded in `connecting` forever, permanently
-+      // holding one pool slot; with `max` connections all doing this, every
-+      // future query queues forever with nothing to ever serve it. Calling
-+      // `onclose` mirrors what a real socket's `close` event does: move the
-+      // connection back to `closed` so the pool can retry it on the next
-+      // query.
-       error(e)
-+      recordClosedForBackoff(true)
-+      onclose(connection, e)
-       return
+@@ -330,6 +364,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       remaining = 0
+       incomings = null
      }
-     x.on('error', error)
-@@ -252,8 +270,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
++
++    incoming.length === 0 && (incoming = Buffer.alloc(0))
    }
  
-   function nextWrite(fn) {
--    const x = socket.write(chunk, fn)
-     nextWriteTimer !== null && clearImmediate(nextWriteTimer)
-+    if (socket === null) {
-+      // PATCH HOM-421 (paperclip): null-socket write guard.
-+      // The socket was torn down between this write being queued and the
-+      // immediate firing: closed() and terminate() both set `socket = null`,
-+      // and a queued nextWrite outlives them. Writing here throws
-+      // `TypeError: Cannot read properties of null (reading 'write')` from a
-+      // macrotask, which is an uncaughtException rather than a rejected
-+      // query promise, so Node's default handler terminates the process.
-+      // Dropping the buffered chunk is the correct outcome: it belongs to a
-+      // connection that no longer exists, and the pool rebuilds and resends
-+      // the query on the reconnect that closed() already scheduled.
-+      // `false` matches what a destroyed Node socket returns.
-+      chunk = nextWriteTimer = null
-+      fn && fn(Errors.connection('CONNECTION_CLOSED', options, socket))
-+      return false
-+    }
-+    const x = socket.write(chunk, fn)
-     chunk = nextWriteTimer = null
-     return x
-   }
-@@ -425,6 +459,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   async function connect() {
+@@ -425,6 +461,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
@@ -255,7 +176,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..47b0ac697999fba9442d114adbfe180a
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -438,6 +473,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -438,6 +475,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      remaining = 0
      incomings = null
      clearImmediate(nextWriteTimer)
@@ -263,7 +184,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..47b0ac697999fba9442d114adbfe180a
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -451,10 +487,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -451,10 +489,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return reconnect()
  
      !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
@@ -352,6 +273,151 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..04dded5c7e2cdc34ac01b29a87cc9324
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
+diff --git a/cjs/src/queue.js b/cjs/src/queue.js
+index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630feadbda2 100644
+--- a/cjs/src/queue.js
++++ b/cjs/src/queue.js
+@@ -9,10 +9,10 @@ function Queue(initial = []) {
+       return xs.length - index
+     },
+     remove: (x) => {
+-      const index = xs.indexOf(x)
+-      return index === -1
++      const at = xs.indexOf(x, index)
++      return at === -1
+         ? null
+-        : (xs.splice(index, 1), x)
++        : (xs.splice(at, 1), x)
+     },
+     push: (x) => (xs.push(x), x),
+     shift: () => {
+@@ -21,6 +21,9 @@ function Queue(initial = []) {
+       if (index === xs.length) {
+         index = 0
+         xs = []
++      } else if (index > 1024 && index * 2 > xs.length) {
++        xs = xs.slice(index)
++        index = 0
+       } else {
+         xs[index - 1] = undefined
+       }
+diff --git a/src/connection.js b/src/connection.js
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..066d0f365ca2b1d4e4110466769207564bea26db 100644
+--- a/src/connection.js
++++ b/src/connection.js
+@@ -133,7 +133,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+         ? (await Promise.resolve(options.socket(options)))
+         : new net.Socket()
+     } catch (e) {
++      // PATCH HOM-441 (paperclip): pool-slot leak on a pre-connect socket-
++      // factory rejection. A custom `socket` factory (see the "Custom
++      // socket" README section) can reject its promise before ever handing
++      // back a socket -- our own inactivity-timeout factory does this on a
++      // dial timeout or an OS-level pre-connect error/close. `error(e)`
++      // alone only rejects whatever query is already queued on this
++      // connection; it never moves `connection` out of the pool's
++      // `connecting` queue, because that only happens via the `close`
++      // listener attached below -- which this catch branch returns from
++      // before ever reaching. With no real socket to fire that listener,
++      // the connection is stranded in `connecting` forever, permanently
++      // holding one pool slot; with `max` connections all doing this, every
++      // future query queues forever with nothing to ever serve it. Calling
++      // `onclose` mirrors what a real socket's `close` event does: move the
++      // connection back to `closed` so the pool can retry it on the next
++      // query.
+       error(e)
++      recordClosedForBackoff(true)
++      onclose(connection, e)
+       return
+     }
+     x.on('error', error)
+@@ -173,8 +191,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       return write(toBuffer(q))
+         && !q.describeFirst
+         && !q.cursorFn
+-        && sent.length < max_pipeline
+         && (!q.options.onexecute || q.options.onexecute(connection))
++        && sent.length < max_pipeline
+     } catch (error) {
+       sent.length === 0 && write(Sync)
+       errored(error)
+@@ -252,8 +270,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function nextWrite(fn) {
+-    const x = socket.write(chunk, fn)
+     nextWriteTimer !== null && clearImmediate(nextWriteTimer)
++    if (socket === null) {
++      // PATCH HOM-421 (paperclip): null-socket write guard.
++      // The socket was torn down between this write being queued and the
++      // immediate firing: closed() and terminate() both set `socket = null`,
++      // and a queued nextWrite outlives them. Writing here throws
++      // `TypeError: Cannot read properties of null (reading 'write')` from a
++      // macrotask, which is an uncaughtException rather than a rejected
++      // query promise, so Node's default handler terminates the process.
++      // Dropping the buffered chunk is the correct outcome: it belongs to a
++      // connection that no longer exists, and the pool rebuilds and resends
++      // the query on the reconnect that closed() already scheduled.
++      // `false` matches what a destroyed Node socket returns.
++      chunk = nextWriteTimer = null
++      fn && fn(Errors.connection('CONNECTION_CLOSED', options, socket))
++      return false
++    }
++    const x = socket.write(chunk, fn)
+     chunk = nextWriteTimer = null
+     return x
+   }
+@@ -330,6 +364,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       remaining = 0
+       incomings = null
+     }
++
++    incoming.length === 0 && (incoming = Buffer.alloc(0))
+   }
+ 
+   async function connect() {
+@@ -425,6 +461,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       error(Errors.connection('CONNECTION_DESTROYED', options))
+ 
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     if (socket) {
+       socket.removeListener('data', data)
+       socket.removeListener('connect', connected)
+@@ -438,6 +475,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     remaining = 0
+     incomings = null
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     socket.removeListener('data', data)
+     socket.removeListener('connect', connected)
+     idleTimer.cancel()
+@@ -451,10 +489,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       return reconnect()
+ 
+     !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    query = results = errorResponse = null
++    result = new Result()
++    rows = 0
++    recordClosedForBackoff(hadError)
++    onclose(connection, Errors.connection('CONNECTION_CLOSED', options, socket))
++  }
++
++  // PATCH HOM-441 (paperclip): `reconnect()` waits `closedTime + delay`, and
++  // `closedTime`/`delay`/`options.shared.retries` used to be set here only.
++  // The pre-connect socket-factory failure branch in `createSocket()` has to
++  // account for its failed dial the same way -- sharing this function instead
++  // of repeating the three lines keeps the two paths from drifting -- or
++  // every re-dial after such a failure fires with zero delay and backoff
++  // never accumulates.
++  function recordClosedForBackoff(hadError) {
+     closedTime = performance.now()
+     hadError && options.shared.retries++
+     delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
+-    onclose(connection, Errors.connection('CONNECTION_CLOSED', options, socket))
+   }
+ 
+   /* Handlers */
 diff --git a/src/index.js b/src/index.js
 index c7fba3dace20173f4cb13f3f138bb6d213b43683..f0888986add8ba02c8853f792ae42dd1cec88c82 100644
 --- a/src/index.js
@@ -415,3 +481,31 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..f0888986add8ba02c8853f792ae42dd1
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
+diff --git a/src/queue.js b/src/queue.js
+index c4ef97164f057db99dce1b9af3401dbb1af37e31..46e7ade55c0a3250137a21117c03ce9166b40bc2 100644
+--- a/src/queue.js
++++ b/src/queue.js
+@@ -9,10 +9,10 @@ function Queue(initial = []) {
+       return xs.length - index
+     },
+     remove: (x) => {
+-      const index = xs.indexOf(x)
+-      return index === -1
++      const at = xs.indexOf(x, index)
++      return at === -1
+         ? null
+-        : (xs.splice(index, 1), x)
++        : (xs.splice(at, 1), x)
+     },
+     push: (x) => (xs.push(x), x),
+     shift: () => {
+@@ -21,6 +21,9 @@ function Queue(initial = []) {
+       if (index === xs.length) {
+         index = 0
+         xs = []
++      } else if (index > 1024 && index * 2 > xs.length) {
++        xs = xs.slice(index)
++        index = 0
+       } else {
+         xs[index - 1] = undefined
+       }

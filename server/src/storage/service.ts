@@ -2,10 +2,23 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ObjectStore } from "./object-store.js";
 import { Readable } from "node:stream";
-import type { StorageService, StorageProvider, PutFileInput, PutFileResult } from "./types.js";
+import type { StorageService, StorageProvider, PutFileInput, PutFileResult, PutObjectResult } from "./types.js";
 import { badRequest, forbidden, unprocessable } from "../errors.js";
+import { cleanupStorageFailure } from "./failure-cleanup.js";
 
 const MAX_SEGMENT_LENGTH = 120;
+
+async function cancellable<T>(signal: AbortSignal | undefined, action: () => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
+  if (!signal) return action();
+  let abort: () => void = () => {};
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try { return await Promise.race([action(), cancelled]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
 
 function sanitizeSegment(value: string): string {
   const cleaned = value
@@ -99,8 +112,10 @@ export function createStorageService(
   return {
     provider: provider.id,
     shared: provider.shared,
+    ...(provider.immutableObjectNamespace ? { immutableObjectNamespace: provider.immutableObjectNamespace } : {}),
 
     async putFile(input: PutFileInput): Promise<PutFileResult> {
+      input.signal?.throwIfAborted();
       assertPutFileInput(input);
       const objectKey = input.objectKey ?? buildObjectKey(input.companyId, input.namespace, input.originalFilename);
       ensureCompanyPrefix(input.companyId, objectKey);
@@ -111,28 +126,34 @@ export function createStorageService(
       if (input.durableKind && provider.shared && !durableStore) {
         throw new Error("Durable object metadata store is not configured");
       }
-      if (input.durableKind && provider.shared && streaming) {
-        throw unprocessable("Durable streamed uploads are not supported");
-      }
       const durableObject = input.durableKind && provider.shared
         ? await durableStore!.put({
             companyId: input.companyId,
             kind: input.durableKind,
             objectKey,
             contentType,
-            body: input.body as Buffer,
+            body: input.body,
             contentLength: byteSize,
             sha256,
+            signal: input.signal,
           })
         : undefined;
+      let receipt: void | PutObjectResult = undefined;
       if (!durableObject) {
         try {
-          await provider.putObject({ objectKey, body: input.body, contentType, contentLength: byteSize });
+          receipt = await provider.putObject({
+            objectKey,
+            body: input.body,
+            contentType,
+            contentLength: byteSize,
+            signal: input.signal,
+            ...("sourceFile" in input && input.sourceFile ? { sourceFile: input.sourceFile } : {}),
+          });
         } catch (error) {
-          await provider.deleteObject({ objectKey }).catch(() => {});
+          await cleanupStorageFailure(signal => provider.deleteObject({ objectKey, signal }));
           throw error;
         } finally {
-          if (streaming) input.body.destroy();
+          if (input.body instanceof Readable) input.body.destroy();
         }
       }
 
@@ -144,10 +165,12 @@ export function createStorageService(
         sha256,
         originalFilename: input.originalFilename,
         durableObject,
+        ...(receipt?.integrity ? { integrity: receipt.integrity } : {}),
       };
     },
 
     async getObject(companyId: string, objectKey: string, options) {
+      options?.signal?.throwIfAborted();
       ensureCompanyPrefix(companyId, objectKey);
       const metadata = durableStore && provider.shared
         ? await durableStore.find(objectKey)
@@ -158,7 +181,7 @@ export function createStorageService(
         }
         if (!options?.range) {
           return {
-            stream: await durableStore!.get(metadata),
+            stream: await durableStore!.get(metadata, options?.signal),
             contentType: metadata.contentType,
             contentLength: metadata.byteSize,
             etag: metadata.etag ?? undefined,
@@ -169,11 +192,11 @@ export function createStorageService(
       return provider.getObject({
         objectKey,
         version: metadata?.version ?? undefined,
-        range: options?.range,
+        range: options?.range, signal: options?.signal,
       });
     },
 
-    async headObject(companyId: string, objectKey: string) {
+    async headObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
       const metadata = durableStore && provider.shared
         ? await durableStore.find(objectKey)
@@ -181,22 +204,30 @@ export function createStorageService(
       if (metadata && metadata.status !== "committed") {
         return { exists: false };
       }
-      return provider.headObject({
+      return cancellable(options?.signal, () => provider.headObject({
+        signal: options?.signal,
         objectKey,
         version: metadata?.version ?? undefined,
-      });
+      }));
     },
 
-    async deleteObject(companyId: string, objectKey: string) {
+    async deleteObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
       const metadata = durableStore && provider.shared
         ? await durableStore.find(objectKey)
         : null;
       if (metadata) {
-        await durableStore!.delete(metadata);
+        await durableStore!.delete(metadata, options);
         return;
       }
-      await provider.deleteObject({ objectKey });
+      await cancellable(options?.signal, () => provider.deleteObject({ objectKey, signal: options?.signal,
+        ...(options?.allVersions ? { allVersions: true } : {}) }));
+    },
+
+    async abortIncompleteUploads(companyId: string, objectKey: string, options) {
+      ensureCompanyPrefix(companyId, objectKey);
+      if (!provider.abortIncompleteUploads) return 0;
+      return cancellable(options?.signal, () => provider.abortIncompleteUploads!({ objectKey, signal: options?.signal }));
     },
   };
 }
