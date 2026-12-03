@@ -894,4 +894,94 @@ describe("pi remote execution", () => {
     expect(result.summary).toBe("Hello 😀");
     expect(result.resultJson).toEqual({ stdout: rawStdout, stderr: "diagnostic stderr\n" });
   });
+
+  it("passes oversized user prompts via stdin instead of positional argv to avoid spawn E2BIG", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-large-prompt-"));
+    cleanupDirs.push(rootDir);
+    const largeBody = `Wake context payload ${"x".repeat(150_000)} END_MARKER`;
+
+    await execute({
+      runId: "run-large-user-prompt",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Warren - CEO",
+        adapterType: "pi_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        command: "pi",
+        model: "openai/gpt-5.4-mini",
+        cwd: rootDir,
+        bootstrapPromptTemplate: largeBody,
+      },
+      context: {},
+      onLog: async () => {},
+    } as never);
+
+    const call = runChildProcess.mock.calls.at(-1) as unknown as
+      | [string, string, string[], { stdin?: string }]
+      | undefined;
+    const args = call?.[2] ?? [];
+    const opts = call?.[3] ?? {};
+    for (const arg of args) {
+      expect(Buffer.byteLength(arg, "utf8")).toBeLessThanOrEqual(64 * 1024);
+    }
+    expect(opts.stdin).toContain("END_MARKER");
+    expect(Buffer.byteLength(opts.stdin ?? "", "utf8")).toBeGreaterThan(140_000);
+  });
+
+  it("writes oversized local system prompts to a temp file and cleans it up after execution", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-large-sysprompt-"));
+    cleanupDirs.push(rootDir);
+    const instructionsPath = path.join(rootDir, "AGENTS.md");
+    const largeInstructions = `# Agent Instructions\n${"rule-line\n".repeat(8_000)}TAIL_TOKEN\n`;
+    await writeFile(instructionsPath, largeInstructions, "utf8");
+
+    let seenSystemPromptFile = "";
+    let seenFileContent = "";
+    runChildProcess.mockImplementationOnce(async (...callArgs: unknown[]) => {
+      const args = callArgs[2] as string[];
+      seenSystemPromptFile = args[args.indexOf("--append-system-prompt") + 1] ?? "";
+      const { readFile } = await import("node:fs/promises");
+      seenFileContent = await readFile(seenSystemPromptFile, "utf8");
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: "",
+        stderr: "",
+        pid: 789,
+        startedAt: new Date().toISOString(),
+      };
+    });
+
+    await execute({
+      runId: "run-large-sysprompt",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Pi Builder",
+        adapterType: "pi_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        command: "pi",
+        model: "openai/gpt-5.4-mini",
+        cwd: rootDir,
+        instructionsFilePath: "AGENTS.md",
+      },
+      context: {},
+      onLog: async () => {},
+    } as never);
+
+    expect(seenSystemPromptFile).toContain("append-system-prompt.md");
+    expect(Buffer.byteLength(seenSystemPromptFile, "utf8")).toBeLessThan(1024);
+    expect(seenFileContent).toContain("TAIL_TOKEN");
+
+    const { access } = await import("node:fs/promises");
+    await expect(access(seenSystemPromptFile)).rejects.toThrow();
+  });
 });
