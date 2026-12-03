@@ -174,6 +174,7 @@ export function responsibilityStatusReportRoutes(db: Db, opts: { heartbeat?: Iss
           details: { issueId: issue.id, identifier: issue.identifier, agentId: issue.assigneeAgentId },
         });
         void queueIssueAssignmentWakeup({
+          db,
           heartbeat,
           issue,
           reason: "issue_assigned",

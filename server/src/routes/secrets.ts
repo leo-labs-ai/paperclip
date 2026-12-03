@@ -1134,7 +1134,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
         const rejected = await proposals.rejectPendingBindingsForSecret(secret.companyId, secret.id, { resolvedByUserId, reason });
         // Same signal as an ordinary rejection, so the proposing agent continues.
         for (const proposal of rejected) {
-          await notifySecretProposalResolution({ proposal, status: "rejected", userId: resolvedByUserId, reason, issues, heartbeat });
+          await notifySecretProposalResolution({ db, proposal, status: "rejected", userId: resolvedByUserId, reason, issues, heartbeat });
         }
       },
     });

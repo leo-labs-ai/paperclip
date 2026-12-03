@@ -563,7 +563,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       } } : {}),
     });
     assertDurableChatWakeupReceipt(request, primaryReceipt);
-    await queueIssueAssignmentWakeup({ heartbeat: options.heartbeat, issue: context.issue,
+    await queueIssueAssignmentWakeup({ db, heartbeat: options.heartbeat, issue: context.issue,
       reason: EXTERNAL_CHAT_MESSAGE_WAKE_REASON, mutation: EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION,
       contextSource: `chat:${context.endpoint.provider}`, taskKey: context.issue.identifier,
       requestedByActorType: request.requestedByActorType, requestedByActorId: request.requestedByActorId,

@@ -623,6 +623,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       ...(runByAgentChanged ? { fromRunByAgentId: row.runByAgentId, toRunByAgentId: runByAgentId } : {}),
     });
     void queueIssueAssignmentWakeup({
+      db,
       heartbeat,
       issue,
       reason: "issue_assigned",

@@ -173,6 +173,7 @@ describe("durable inbound chat scheduler receipts", () => {
       });
     const wake = (durableChatRequest: ReturnType<typeof request>) =>
       queueIssueAssignmentWakeup({
+        db,
         heartbeat,
         issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" },
         reason: "External chat message received",
@@ -517,6 +518,7 @@ describe("durable inbound chat scheduler receipts", () => {
     const f = await retryFixture(true);
     const ordinary = f.request;
     await queueIssueAssignmentWakeup({
+      db,
       heartbeat: f.heartbeat,
       issue: {
         id: f.issueId,
@@ -1291,6 +1293,7 @@ describe("durable inbound chat scheduler receipts", () => {
       );
       const request = f.request(failedCommentId);
       await queueIssueAssignmentWakeup({
+        db,
         heartbeat: f.heartbeat,
         issue: {
           id: f.issueId,

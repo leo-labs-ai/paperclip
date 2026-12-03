@@ -1,5 +1,6 @@
 import { agentWakeupRequests, agents, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
+import { RecordedWakeRefusal } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import type { DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 
@@ -92,11 +93,9 @@ export function queueIssueAssignmentWakeup(input: {
       },
     })
     .catch(async (err) => {
-      // Fork (#102): durably record wakeup failures so the board can see
-      // them. Durable chat wakes are the exception: upstream's chat outbox
-      // owns their receipt/retry accounting, and a synthetic failed row here
-      // would double-count against it.
-      if (input.durableChatRequest) {
+      // A second receipt would hide admission's saved wait on the board.
+      // Durable chat's outbox likewise owns its receipt and retries.
+      if (input.durableChatRequest || err instanceof RecordedWakeRefusal) {
         logger.warn({ err, issueId: input.issue.id }, "failed to wake assignee on issue assignment");
         if (input.rethrowOnError) throw err;
         return null;

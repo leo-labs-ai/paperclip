@@ -55,6 +55,7 @@ export function statusCardEvaluationService(db: Db, heartbeat: IssueAssignmentWa
           // an unassigned claimed card is not a completed sweep.
           try {
             await queueIssueAssignmentWakeup({
+              db,
               heartbeat, issue: generatingIssue,
               reason: "status_card_update_assigned",
               mutation: "status_card.scheduler_update_requested",

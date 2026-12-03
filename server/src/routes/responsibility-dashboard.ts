@@ -199,6 +199,7 @@ export function responsibilityDashboardRoutes(db: Db, opts: { heartbeat?: IssueA
       // A Create conversation waits for the interview answers, which wake the agent; nothing runs until then.
       if (!interviewPosted) {
         void queueIssueAssignmentWakeup({
+          db,
           heartbeat,
           issue,
           reason: "issue_assigned",

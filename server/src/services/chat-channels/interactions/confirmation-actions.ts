@@ -266,7 +266,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       throw error;
     }
 
-    for (const createdIssue of createdIssues) await queueIssueAssignmentWakeup({ heartbeat: options.heartbeat, issue: createdIssue, reason: "issue_assigned", mutation: "interaction_accept", contextSource: "issue.interaction.accept", requestedByActorType: "user", requestedByActorId: principal.userId });
+    for (const createdIssue of createdIssues) await queueIssueAssignmentWakeup({ db, heartbeat: options.heartbeat, issue: createdIssue, reason: "issue_assigned", mutation: "interaction_accept", contextSource: "issue.interaction.accept", requestedByActorType: "user", requestedByActorId: principal.userId });
     await options.confirmationResolutionPersistBarrier?.();
     if (!(await settleTerminalConfirmationAction(action.id))) {
       throw new Error(

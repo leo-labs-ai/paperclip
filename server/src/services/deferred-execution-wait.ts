@@ -1,4 +1,4 @@
-import { HttpError } from "../errors.js";
+import { RecordedWakeRefusal } from "../errors.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -7,9 +7,7 @@ import { persistActivity, publishActivity, type ActivityPublication } from "./ac
 /** Admission has saved this refusal on the caller's durable deferred receipt.
  * HTTP callers still receive the existing 409; receipt recovery waits for its
  * owning gate producer instead of treating the refusal as infrastructure debt. */
-export class PersistedExecutionWaitRefusal extends HttpError {
-  constructor(message: string, details?: unknown) { super(409, message, details); }
-}
+export class PersistedExecutionWaitRefusal extends RecordedWakeRefusal {}
 
 /**
  * Save why a deferred request cannot start yet. When the reason changes, the

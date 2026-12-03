@@ -195,7 +195,7 @@ describePostgres("saved intents while another run's accounting is pending", () =
     const f = await seedHeldComment();
     const [task] = await db.insert(issues).values({ companyId: f.companyId, title: "Created during pending accounting", status: "todo",
       assigneeAgentId: f.agentId, responsibleUserId: f.userId, issueNumber: 2 }).returning();
-    await queueIssueAssignmentWakeup({ heartbeat, issue: { id: task.id, assigneeAgentId: f.agentId, status: "todo" },
+    await queueIssueAssignmentWakeup({ db, heartbeat, issue: { id: task.id, assigneeAgentId: f.agentId, status: "todo" },
       reason: "issue_assigned", mutation: "create", contextSource: "issue.create",
       requestedByActorType: "user", requestedByActorId: f.userId, rethrowOnError: true });
     await heartbeat.drainActiveRunExecutions();

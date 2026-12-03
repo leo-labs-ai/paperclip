@@ -132,6 +132,7 @@ import {
 } from "@paperclipai/db";
 import {
   conflict,
+  RecordedWakeRefusal,
   HttpError,
   notFound,
 } from "../../errors.js";
@@ -400,6 +401,14 @@ function dailyLimitConversationRefusal(cap: { reason: string; observed: number; 
   // No receipt is written, so the person's message stays owed in the outbox
   // until the limit resets (agent-conversations.ts conversationDeliveryHold).
   return conflict("Agent reached its daily limit", { reason: cap.reason, observed: cap.observed, limit: cap.limit });
+}
+
+// A skipped receipt (new or coalesced) and a saved deferred receipt both
+// describe the refusal. Only the latter may defer recovery of an existing request.
+function admissionRefusal(message: string, details: unknown, receipt?: { created: boolean; waitSaved?: boolean }) {
+  if (receipt?.waitSaved) return new PersistedExecutionWaitRefusal(message, details);
+  if (receipt && receipt.waitSaved === undefined) return new RecordedWakeRefusal(message, details);
+  return conflict(message, details);
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -3513,8 +3522,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       if (caseRequest || source === "timer") return null;
       const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId };
-      throw wait.waitSaved ? new PersistedExecutionWaitRefusal(budgetBlock.reason, details)
-        : conflict(budgetBlock.reason, details);
+      throw admissionRefusal(budgetBlock.reason, details, wait);
     }
 
     // Setup delays execution, but must not discard work accepted by a caller.
@@ -3526,17 +3534,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (invokability.reason === "paused" && (await canSaveDeferredMessage()))
         throw await saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
-      let waitSaved = false;
+      let wait;
       if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
-        const wait = await writeSkippedRequest("agent.not_invokable", {
+        wait = await writeSkippedRequest("agent.not_invokable", {
           error: invokability.message,
         }, { status: agent.status, reason: invokability.reason });
-        waitSaved = wait.waitSaved === true;
       }
       const details = { status: agent.status, reason: invokability.reason,
         invalidOrgChain: invokability.invalidOrgChain, ...invokability.details };
-      throw waitSaved ? new PersistedExecutionWaitRefusal(invokability.message, details)
-        : conflict(invokability.message, details);
+      throw admissionRefusal(invokability.message, details, wait);
     }
 
     const policy = parseHeartbeatPolicy(agent);

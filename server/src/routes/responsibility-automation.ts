@@ -215,6 +215,7 @@ export function responsibilityAutomationRoutes(
         details: { conversationIssueId: issue.id, identifier: issue.identifier, agentId: issue.assigneeAgentId },
       });
       void queueIssueAssignmentWakeup({
+        db,
         heartbeat,
         issue,
         reason: "issue_assigned",

@@ -9,6 +9,11 @@ export class HttpError extends Error {
   }
 }
 
+/** Admission already recorded the wake's outcome, including a coalesced wait. */
+export class RecordedWakeRefusal extends HttpError {
+  constructor(message: string, details?: unknown) { super(409, message, details); }
+}
+
 export function badRequest(message: string, details?: unknown) {
   return new HttpError(400, message, details);
 }

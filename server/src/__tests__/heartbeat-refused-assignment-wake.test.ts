@@ -87,7 +87,7 @@ describePostgres("refused assignment wake during a temporary admission hold", ()
   }
 
   async function assign(f: Awaited<ReturnType<typeof seedHeldCompany>>) {
-    return queueIssueAssignmentWakeup({ heartbeat, issue: { id: f.issueId, assigneeAgentId: f.agentId, status: "todo" },
+    return queueIssueAssignmentWakeup({ db, heartbeat, issue: { id: f.issueId, assigneeAgentId: f.agentId, status: "todo" },
       reason: "issue_assigned", mutation: "create", contextSource: "issue.create",
       requestedByActorType: "user", requestedByActorId: f.userId, rethrowOnError: true });
   }
@@ -98,9 +98,9 @@ describePostgres("refused assignment wake during a temporary admission hold", ()
   it("keeps the task waiting during the hold and starts exactly one run once it clears", async () => {
     const f = await seedHeldCompany();
     await expect(assign(f)).rejects.toMatchObject({ status: 409 });
-    const [refused] = await db.select().from(agentWakeupRequests).where(and(
+    const receipts = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.agentId)));
-    expect(refused).toMatchObject({ status: "skipped", reason: "budget.blocked" });
+    expect(receipts).toMatchObject([{ status: "skipped", reason: "budget.blocked" }]);
 
     // Recovery sweeps while the hold lasts must not turn the wait into a dead `blocked` task.
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
