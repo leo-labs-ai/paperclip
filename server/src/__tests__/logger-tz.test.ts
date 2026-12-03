@@ -32,12 +32,6 @@ const mockPino = vi.hoisted(() => {
   return fn;
 });
 
-// Mock fs so the module-level mkdirSync call is a no-op in tests.
-vi.mock("node:fs", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, mkdirSync: vi.fn() };
-});
-
 vi.mock("pino", () => ({
   default: mockPino,
 }));
@@ -76,7 +70,17 @@ describe("logger translateTime respects TZ environment variable", () => {
     await import("../middleware/logger.js");
 
     expect(mockTransport).not.toHaveBeenCalled();
+    expect((await import("../config-file.js")).readConfigFile).not.toHaveBeenCalled();
     expect(mockPino).toHaveBeenCalledWith(expect.objectContaining({ level: "info" }));
+  });
+
+  it("starts managed development logging before a configuration snapshot exists", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "synthetic");
+    vi.stubEnv("PAPERCLIP_LOG_DIR", undefined);
+    await import("../middleware/logger.js");
+    expect((await import("../config-file.js")).readConfigFile).not.toHaveBeenCalled();
+    expect(mockTransport.mock.calls[0][0].targets[1].options.destination).toBe("/tmp/paperclip-test-logs/server.log");
   });
 
   it("SYS: prefix produces timezone-sensitive output: UTC epoch formats differently under UTC vs UTC+8", () => {

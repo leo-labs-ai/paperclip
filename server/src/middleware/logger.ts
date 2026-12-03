@@ -1,9 +1,9 @@
 import path from "node:path";
-import fs from "node:fs";
 import pino from "pino";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { readConfigFile } from "../config-file.js";
+import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { resolveDefaultLogsDir, resolveHomeAwarePath } from "../home-paths.js";
 import { pinoHttp } from "pino-http";
 import { HTTP_LOG_REDACT_PATHS } from "./http-log-redaction.js";
@@ -35,16 +35,15 @@ function resolveServerLogDir(): string {
   const envOverride = process.env.PAPERCLIP_LOG_DIR?.trim();
   if (envOverride) return resolveHomeAwarePath(envOverride);
 
+  // The managed configuration snapshot is loaded after bootstrap logging starts.
+  if (isCloudManagedInstance()) return resolveDefaultLogsDir();
+
   const fileLogDir = readConfigFile()?.logging.logDir?.trim();
   if (fileLogDir) return resolveHomeAwarePath(fileLogDir);
 
   return resolveDefaultLogsDir();
 }
 
-const logDir = resolveServerLogDir();
-fs.mkdirSync(logDir, { recursive: true });
-
-const logFile = path.join(logDir, "server.log");
 const isProduction = process.env.NODE_ENV === "production";
 const loggerOptions = {
   redact: [...HTTP_LOG_REDACT_PATHS],
@@ -74,7 +73,7 @@ export const logger = isProduction
           },
           {
             target: "pino-pretty",
-            options: { ...sharedOpts, colorize: false, destination: logFile, mkdir: true },
+            options: { ...sharedOpts, colorize: false, destination: path.join(resolveServerLogDir(), "server.log"), mkdir: true },
             level: "debug",
           },
         ],
