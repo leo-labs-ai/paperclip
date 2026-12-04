@@ -72,6 +72,9 @@ const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
 const PAPERCLIP_SESSIONS_DIR = path.join(os.homedir(), ".pi", "paperclips");
 const PI_AGENT_SKILLS_DIR = path.join(os.homedir(), ".pi", "agent", "skills");
+// Stay well below Linux's per-argument MAX_ARG_STRLEN (131,072 bytes) so large
+// wake/system prompts never fail with `spawn E2BIG`.
+const MAX_INLINE_ARGV_BYTES = 64 * 1024;
 
 function firstNonEmptyLine(text: string): string {
   return (
@@ -458,6 +461,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
     let remoteRuntimeRootDir: string | null = null;
     let localSkillsDir: string | null = null;
+    let tempSystemPromptFile: string | null = null;
     let remoteSkillsDir: string | null = null;
     let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
 
@@ -680,10 +684,24 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const systemOwnsDefaultPolicy = !hasCustomPromptTemplate || Boolean(resolvedInstructionsFilePath && !instructionsReadFailed);
       const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
 
+      let appendSystemPromptArg = renderedSystemPromptExtension;
+      if (
+        !executionTargetIsRemote &&
+        Buffer.byteLength(renderedSystemPromptExtension, "utf8") > MAX_INLINE_ARGV_BYTES
+      ) {
+        const promptDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-pi-sysprompt-"));
+        tempSystemPromptFile = path.join(promptDir, "append-system-prompt.md");
+        await fs.writeFile(tempSystemPromptFile, renderedSystemPromptExtension, "utf8");
+        appendSystemPromptArg = tempSystemPromptFile;
+      }
+
       const commandNotes = (() => {
         const notes = [...preparedRuntimeConfig.notes];
         if (stdoutLogMode !== "raw") {
           notes.push(`Pi stdout run-log compaction mode: ${stdoutLogMode}`);
+        }
+        if (tempSystemPromptFile) {
+          notes.push(`Passed large system prompt via file (${renderedSystemPromptExtension.length} chars) to stay under MAX_ARG_STRLEN.`);
         }
         if (!resolvedInstructionsFilePath) return notes;
         if (instructionsReadFailed) {
@@ -699,15 +717,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         return notes;
       })();
 
-      const buildArgs = (sessionFile: string, userPrompt: string): string[] => {
+      const buildArgs = (sessionFile: string, userPrompt: string, passPromptViaStdin: boolean): string[] => {
         const args: string[] = [];
 
         // Use JSON mode for structured output with print mode (non-interactive)
         args.push("--mode", "json");
         args.push("-p"); // Non-interactive mode: process prompt and exit
 
-        // Use --append-system-prompt to extend Pi's default system prompt
-        args.push("--append-system-prompt", renderedSystemPromptExtension);
+        // Use --append-system-prompt to extend Pi's default system prompt (accepts inline text or file path)
+        args.push("--append-system-prompt", appendSystemPromptArg);
 
         if (provider) args.push("--provider", provider);
         if (modelId) args.push("--model", modelId);
@@ -720,8 +738,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (extraArgs.length > 0) args.push(...extraArgs);
         args.push("--extension", attributionExtensionPath);
 
-        // Add the user prompt as the last argument
-        args.push(userPrompt);
+        // Add the user prompt as the last argument unless piped over stdin to avoid E2BIG
+        if (!passPromptViaStdin) {
+          args.push(userPrompt);
+        }
 
         return args;
       };
@@ -763,13 +783,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           sessionHandoffChars: sessionHandoffNote.length,
           heartbeatPromptChars: attemptRenderedHeartbeatPrompt.length,
         };
-        const args = buildArgs(sessionFile, userPrompt);
+        const passPromptViaStdin = Buffer.byteLength(userPrompt, "utf8") > MAX_INLINE_ARGV_BYTES;
+        const attemptCommandNotes = passPromptViaStdin
+          ? [
+              ...commandNotes,
+              `Passed large user prompt via stdin (${userPrompt.length} chars) to stay under MAX_ARG_STRLEN.`,
+            ]
+          : commandNotes;
+        const args = buildArgs(sessionFile, userPrompt, passPromptViaStdin);
         if (onMeta) {
           await onMeta({
             adapterType: "pi_local",
             command: resolvedCommand,
             cwd: effectiveExecutionCwd,
-            commandNotes,
+            commandNotes: attemptCommandNotes,
             commandArgs: args,
             env: loggedEnv,
             prompt: userPrompt,
@@ -818,6 +845,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           onProcessStopped: providerStop.beginInvocation(),
           cwd,
           env: executionTargetIsRemote ? env : runtimeEnv,
+          ...(passPromptViaStdin ? { stdin: userPrompt } : {}),
           timeoutSec,
           graceSec,
           onSpawn,
@@ -969,6 +997,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           paperclipBridge?.stop(),
           restoreRemoteWorkspace?.(),
           localSkillsDir ? fs.rm(path.dirname(localSkillsDir), { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
+          tempSystemPromptFile ? fs.rm(path.dirname(tempSystemPromptFile), { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
         ]);
       }
     }
