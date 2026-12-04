@@ -207,9 +207,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const notSupersededByUserContinuation = interactionNotSupersededSql(issueThreadInteractions.companyId,
       sql`${issueThreadInteractions.issueId}::text`, issueThreadInteractions.createdAt);
 
-    const [activeRuns, latestRuns, wakes, chatWakes, nativePending, handoffs, goals, interactions, approvalRows,
-      blockerRows, resolvedBlockerRows, childRows, actionMap, agentRows, companyRows, onboardingRows, blockActivity, interruptions,
-      savedWorkRows] = await Promise.all([
+    // Run independent fact queries in bounded waves (max 5 concurrent) so a
+    // background sweep never saturates the shared DB connection pool and starves
+    // interactive HTTP / auth lookups (leo-labs-ai/paperclip#159, #187).
+    const [activeRuns, latestRuns, wakes, chatWakes, nativePending] = await Promise.all([
       database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at),
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
         explicitUserContinuation: sql<boolean>`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'` })
@@ -255,6 +256,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         or(inArray(nativeRunFinalizations.recoveryState, NATIVE_PENDING_RECOVERY_STATES),
           eq(nativeRunFinalizations.phase, "retryable_failure")),
         sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> 'explicit_user_continuation'`)),
+    ]);
+
+    const [handoffs, goals, interactions, approvalRows, blockerRows] = await Promise.all([
       database.selectDistinct({ issueId: caseHandoffs.issueId }).from(caseHandoffs).where(and(eq(caseHandoffs.companyId, companyId),
         inArray(caseHandoffs.issueId, ids), eq(caseHandoffs.destinationKind, "agent"),
         inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))),
@@ -278,6 +282,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .where(and(eq(issueRelations.companyId, companyId), inArray(issueRelations.relatedIssueId, ids),
           eq(issueRelations.type, "blocks"), sql`${issues.status} not in ('done', 'cancelled')`))
         .groupBy(issueRelations.relatedIssueId),
+    ]);
+
+    const [resolvedBlockerRows, childRows, actionMap, agentRows, companyRows] = await Promise.all([
       database.select({ issueId: issueRelations.relatedIssueId,
         at: sql<string | null>`max(coalesce(${issues.completedAt}, ${issues.cancelledAt}))` }).from(issueRelations)
         .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
@@ -290,6 +297,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       issueRecoveryActionService(database).listActiveForIssues(companyId, ids),
       agentIds.length ? database.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
       database.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
+    ]);
+
+    const [onboardingRows, blockActivity, interruptions, savedWorkRows] = await Promise.all([
       database.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids),
         onboardingFirstTaskAwaitingUserSql(issues.companyId, issues.id, issues.originKind))),
       blockedRows.length ? database.execute<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(sql`

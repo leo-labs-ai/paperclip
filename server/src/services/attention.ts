@@ -2167,16 +2167,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         });
       }
 
-      // A count needs the blocked tasks that the task list returns, in the
-      // order of the list, and the blocker attention of each one. It asks the
-      // list for those rows alone and classifies them with the function that
-      // the full list calls.
-      const blockedIssues = summaryOnly
-        ? await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked", readCondition })
-        : await issueService(db).list(companyId, { status: "blocked", includeBlockedBy: true, readCondition });
-      const countedBlockerAttention = summaryOnly
-        ? await issueService(db).listBlockerAttention(companyId, blockedIssues)
-        : null;
+      // Read only the blocked root columns needed for blocker attention instead
+      // of hydrating full issueService.list() payloads (labels, descriptions,
+      // active runs, lastActivity, reviewAttention) that are discarded here.
+      const blockedIssues = await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked", readCondition });
+      const countedBlockerAttention = await issueService(db).listBlockerAttention(companyId, blockedIssues);
       type BlockedAttentionIssue = IssueSubjectRow & {
         blockerAttention?: {
           state?: string;
