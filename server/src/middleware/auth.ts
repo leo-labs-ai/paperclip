@@ -275,6 +275,28 @@ interface ActorMiddlewareOptions {
   localAgentProcessBoundary?: LocalAgentProcessBoundary | null;
 }
 
+const AGENT_API_KEY_TOUCH_DEBOUNCE_MS = 60_000;
+const AGENT_API_KEY_TOUCH_CACHE_MAX = 2_000;
+const touchedAgentApiKeys = new Map<string, number>();
+
+function shouldTouchAgentApiKey(keyId: string, lastUsedAt: Date | null | undefined, nowMs = Date.now()): boolean {
+  if (lastUsedAt && nowMs - lastUsedAt.getTime() < AGENT_API_KEY_TOUCH_DEBOUNCE_MS) return false;
+  const cachedAt = touchedAgentApiKeys.get(keyId);
+  if (cachedAt !== undefined && nowMs - cachedAt < AGENT_API_KEY_TOUCH_DEBOUNCE_MS) return false;
+  if (touchedAgentApiKeys.size >= AGENT_API_KEY_TOUCH_CACHE_MAX) {
+    for (const [id, ts] of touchedAgentApiKeys) {
+      if (nowMs - ts >= AGENT_API_KEY_TOUCH_DEBOUNCE_MS) touchedAgentApiKeys.delete(id);
+    }
+    while (touchedAgentApiKeys.size >= AGENT_API_KEY_TOUCH_CACHE_MAX) {
+      const oldest = touchedAgentApiKeys.keys().next().value;
+      if (!oldest) break;
+      touchedAgentApiKeys.delete(oldest);
+    }
+  }
+  touchedAgentApiKeys.set(keyId, nowMs);
+  return true;
+}
+
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
 
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
@@ -563,12 +585,14 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    await authDbLookup(() =>
-      db
-        .update(agentApiKeys)
-        .set({ lastUsedAt: new Date() })
-        .where(eq(agentApiKeys.id, key.id)),
-    );
+    if (shouldTouchAgentApiKey(key.id, key.lastUsedAt)) {
+      await authDbLookup(() =>
+        db
+          .update(agentApiKeys)
+          .set({ lastUsedAt: new Date() })
+          .where(eq(agentApiKeys.id, key.id)),
+      );
+    }
 
     const agentRecord = await authDbLookup(() => loadAgentAuthentication(db, key.agentId));
 

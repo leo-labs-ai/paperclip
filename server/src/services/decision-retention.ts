@@ -140,12 +140,24 @@ export function decisionRetentionService(
   async function syncItems(companyId: string, items: readonly RetentionSource[]) {
     if (items.length === 0) return new Map<string, DecisionRetentionState>();
     const unique = [...new Map(items.map(item => [itemSourceKey(item), item])).values()];
+    const sourceIds = [...new Set(unique.map(item => item.subject.id))];
+    const selectRows = (reader: Pick<Db, "select">) => reader.select().from(decisionRetention).where(and(
+      eq(decisionRetention.companyId, companyId),
+      inArray(decisionRetention.sourceId, sourceIds),
+    ));
+
+    // Fast read-only path: skip opening a write transaction on GET /attention
+    // when every item already exists with matching sourceActivityAt.
+    const initialRows = await selectRows(db);
+    const initialByKey = new Map(initialRows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
+    const hasMissingOrChanged = unique.some((item) => {
+      const row = initialByKey.get(itemSourceKey(item));
+      return !row || row.sourceActivityAt.getTime() !== new Date(item.activityAt).getTime();
+    });
+    if (!hasMissingOrChanged) return initialByKey;
+
     return db.transaction(async tx => {
-      const select = () => tx.select().from(decisionRetention).where(and(
-        eq(decisionRetention.companyId, companyId),
-        inArray(decisionRetention.sourceId, unique.map(item => item.subject.id)),
-      ));
-      let rows = await select();
+      let rows = await selectRows(tx as unknown as Db);
       const existing = new Set(rows.map(row => sourceKey(row.sourceKind, row.sourceId)));
       const missing = unique.filter(item => !existing.has(itemSourceKey(item)));
       if (missing.length) {
@@ -153,7 +165,7 @@ export function decisionRetentionService(
         await tx.insert(decisionRetention).values(missing.map(item => ({
           companyId, sourceKind: item.sourceKind, sourceId: item.subject.id, sourceActivityAt: new Date(item.activityAt),
         }))).onConflictDoNothing({ target: [decisionRetention.companyId, decisionRetention.sourceKind, decisionRetention.sourceId] });
-        rows = await select();
+        rows = await selectRows(tx as unknown as Db);
       }
       const byKey = new Map(rows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
       for (const item of unique) {

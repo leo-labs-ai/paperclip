@@ -1,0 +1,113 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents,
+  companies,
+  createDb,
+  heartbeatRuns,
+  type Db,
+} from "@paperclipai/db";
+import { agentExecutionStopBlocker } from "../services/agent-execution-stop.js";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+
+const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXECUTION_STOP_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalUrl
+  ? { supported: true, reason: undefined }
+  : await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+describeEmbeddedPostgres("agentExecutionStopBlocker", () => {
+  let db: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let companyId: string;
+
+  beforeAll(async () => {
+    if (externalUrl) {
+      db = createDb(externalUrl);
+    } else {
+      tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-execution-stop-");
+      db = createDb(tempDb.connectionString);
+    }
+    const [company] = await db
+      .insert(companies)
+      .values({ name: "Stop Blocker Co", issuePrefix: `SB${randomUUID().slice(0, 6).toUpperCase()}` })
+      .returning();
+    companyId = company!.id;
+  }, 60_000);
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await tempDb?.cleanup();
+  });
+
+  async function createAgent(name: string) {
+    const [agent] = await db
+      .insert(agents)
+      .values({ companyId, name, status: "idle", lifecycleState: "pausing" })
+      .returning();
+    return agent!;
+  }
+
+  it("ignores historical pre-boot cancelled legacy runs with no PID (prevents pausing deadlock #188)", async () => {
+    const agent = await createAgent("Legacy Historical");
+    const bootAt = new Date("2026-12-04T10:00:00Z");
+    const preBootFinishedAt = new Date("2026-05-06T08:00:00Z");
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      status: "cancelled",
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      executionStage: "running",
+      startedAt: new Date("2026-05-06T07:55:00Z"),
+      finishedAt: preBootFinishedAt,
+      processPid: null,
+      processGroupId: null,
+      resultJson: { legacyPayload: "x".repeat(4096) },
+    });
+
+    const blocker = await agentExecutionStopBlocker(db, [agent.id], { bootAt });
+    expect(blocker).toBeNull();
+  });
+
+  it("still blocks on post-boot cancelled legacy runs without cancellation acknowledgement", async () => {
+    const agent = await createAgent("Legacy PostBoot");
+    const bootAt = new Date("2026-12-04T10:00:00Z");
+    const postBootFinishedAt = new Date("2026-12-04T10:05:00Z");
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      status: "cancelled",
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      executionStage: "running",
+      startedAt: new Date("2026-12-04T10:01:00Z"),
+      finishedAt: postBootFinishedAt,
+      processPid: null,
+      processGroupId: null,
+      resultJson: {},
+    });
+
+    const blocker = await agentExecutionStopBlocker(db, [agent.id], { bootAt });
+    expect(blocker).toBe("legacy_stop_unproven");
+  });
+
+  it("fast-fails on non-terminal runs", async () => {
+    const agent = await createAgent("Running Agent");
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      status: "running",
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      startedAt: new Date(),
+    });
+
+    const blocker = await agentExecutionStopBlocker(db, [agent.id]);
+    expect(blocker).toBe("run_not_terminal");
+  });
+});
