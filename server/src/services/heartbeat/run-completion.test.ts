@@ -651,7 +651,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const finalizedAfterRecovery: boolean[] = [];
     f.deps.runLogStore.finalize.mockImplementation(async () => {
       finalizedAfterRecovery.push(recovered);
-      return { bytes: 123, sha256: "log-hash", compressed: true };
+      return { bytes: 123, sha256: "log-hash", compressed: true, logRef: "run-1.ndjson.gz" };
     });
     const completion = operation === "completeRun" ? f.completion.completeRun({ ...f.input, output })
       : f.completion.failRun({ ...f.failure(new Error("reattach preparation failed")), output });
