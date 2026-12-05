@@ -218,7 +218,7 @@ describe("preserved native response wait", () => {
         req.actor = { type: "board", userId: f.userId, source: "local_implicit", companyIds: [f.companyId], isInstanceAdmin: false };
         next();
       });
-      app.use("/api", issueRoutes(db, { provider: "local_disk", putFile: async () => { throw new Error("unused"); },
+      app.use("/api", issueRoutes(db, { provider: "local_disk", shared: false, putFile: async () => { throw new Error("unused"); },
         getObject: async () => { throw new Error("unused"); }, headObject: async () => ({ exists: false }), deleteObject: async () => {} }));
       app.use(errorHandler);
       const server = createServer(app);
