@@ -22,6 +22,7 @@ export function listAttentionExhaustedRuns(db: Db, companyId: string) {
     .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
     .as("latest_exhaustion");
 
+  const runContext = sql`run_context.snapshot`;
   return db
     .select({
       id: heartbeatRuns.id,
@@ -34,8 +35,8 @@ export function listAttentionExhaustedRuns(db: Db, companyId: string) {
       // Preserve JSON types and issueId/taskId fallback semantics without
       // transferring prompts, transcripts, or the rest of the run context.
       contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
-        'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
-        'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
+        'issueId', ${runContext} -> 'issueId',
+        'taskId', ${runContext} -> 'taskId'
       )`,
       createdAt: heartbeatRuns.createdAt,
       updatedAt: heartbeatRuns.updatedAt,
@@ -45,6 +46,9 @@ export function listAttentionExhaustedRuns(db: Db, companyId: string) {
     .from(heartbeatRuns)
     .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
     .innerJoin(latestExhaustion, eq(latestExhaustion.runId, heartbeatRuns.id))
+    // Read the full value once; OFFSET 0 keeps the planner from inlining
+    // the extraction and decompressing the stored context for each key.
+    .innerJoinLateral(sql`(select ${heartbeatRuns.contextSnapshot} #> '{}' as snapshot offset 0) run_context`, sql`true`)
     .where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(agents.companyId, companyId),
