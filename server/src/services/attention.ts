@@ -2519,11 +2519,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }, issueId ? { key: `blocked:${issueId}`, anchor: false } : null);
       }
 
-      // A count reads the open incidents of the budget overview without the
-      // spend of every policy, which the overview also sums.
-      const openBudgetIncidents = summaryOnly
-        ? await budgetService(db).openIncidents(companyId)
-        : (await budgetService(db).overview(companyId)).activeIncidents;
+      // The overview's `activeIncidents`, without the spend of every policy
+      // that it also sums and the feed never shows.
+      const openBudgetIncidents = await budgetService(db).openIncidents(companyId);
       for (const incident of openBudgetIncidents) {
         const observedPercent = budgetObservedPercent(incident.amountObserved, incident.amountLimit);
         if (incident.thresholdType !== "hard" && observedPercent < ATTENTION_BUDGET_WARNING_PERCENT) continue;
