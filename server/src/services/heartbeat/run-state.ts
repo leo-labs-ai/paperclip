@@ -13,6 +13,7 @@ import {
   eq,
   getTableColumns,
   gt,
+  inArray,
   isNull,
   or,
   sql,
@@ -1802,11 +1803,31 @@ export function createHeartbeatRunState(db: Db) {
       companyId: string,
       agentId?: string,
       limit?: number,
-      options: { summary?: boolean } = {},
+      options: { summary?: boolean; latestFailuresOnly?: boolean } = {},
     ) => {
       const safeForLegacyEncoding = await hasUnsafeTextProjectionDatabase();
       const summary = options.summary === true;
+      const boundedLimit = Number.isFinite(limit)
+        ? Math.max(1, Math.min(HEARTBEAT_RUN_LIST_MAX_LIMIT, Math.trunc(limit!)))
+        : HEARTBEAT_RUN_LIST_DEFAULT_LIMIT;
+      const runScope = and(eq(heartbeatRuns.companyId, companyId),
+        agentId ? eq(heartbeatRuns.agentId, agentId) : undefined);
       const rows = await retryIdempotentDatabaseOperation(async () => {
+        let condition = runScope;
+        if (options.latestFailuresOnly) {
+          // Bound the same recent window and find each agent's latest run before
+          // testing its status. Only surviving failures need JSON projections.
+          const recent = db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId,
+            status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt })
+            .from(heartbeatRuns).where(runScope)
+            .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(boundedLimit)
+            .as("recent_runs");
+          const latest = db.selectDistinctOn([recent.agentId], { id: recent.id, status: recent.status })
+            .from(recent).orderBy(recent.agentId, desc(recent.createdAt), desc(recent.id)).as("latest_runs");
+          const failures = db.select({ id: latest.id }).from(latest)
+            .where(inArray(latest.status, ["failed", "timed_out"]));
+          condition = and(runScope, inArray(heartbeatRuns.id, failures));
+        }
         const query = db
           .select(
             summary
@@ -1828,19 +1849,8 @@ export function createHeartbeatRunState(db: Db) {
           )
           .from(heartbeatRuns)
           .leftJoin(heartbeatRunListContextRecord, sql`true`)
-          .where(
-            agentId
-              ? and(
-                  eq(heartbeatRuns.companyId, companyId),
-                  eq(heartbeatRuns.agentId, agentId),
-                )
-              : eq(heartbeatRuns.companyId, companyId),
-          )
-          .orderBy(desc(heartbeatRuns.createdAt));
-
-        const boundedLimit = Number.isFinite(limit)
-          ? Math.max(1, Math.min(HEARTBEAT_RUN_LIST_MAX_LIMIT, Math.trunc(limit!)))
-          : HEARTBEAT_RUN_LIST_DEFAULT_LIMIT;
+          .where(condition)
+          .orderBy(desc(heartbeatRuns.createdAt), ...(options.latestFailuresOnly ? [desc(heartbeatRuns.id)] : []));
         return await query.limit(boundedLimit);
       });
       return rows.map((row) => {
