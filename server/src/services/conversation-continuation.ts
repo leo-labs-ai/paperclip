@@ -1,6 +1,7 @@
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 
@@ -29,10 +30,12 @@ export function claimedAdapterType(run: Pick<typeof heartbeatRuns.$inferSelect, 
 
 const CANONICAL_UUID_RE = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
-/** Run linkage to an issue. Indexable form of coalesce(native_issue_id::text, context->>'issueId') = issue. */
+/** Run linkage to an issue. Indexable form of coalesce(native_issue_id::text, context->>'issueId') = issue.
+ * native_issue_id is compared as a uuid because casting the column to text cannot use its indexes.
+ * Non-canonical issue ids (uppercase, malformed) never match natively and never raise a cast error. */
 export function runIssueLinkPredicate(issueId: unknown) {
   return or(
-    sql`${heartbeatRuns.nativeIssueId}::text = ${issueId}::text`,
+    sql`${heartbeatRuns.nativeIssueId} = ${canonicalExecutionUuid(sql`${issueId}::text`)}`,
     and(
       sql`${heartbeatRuns.nativeIssueId} is null`,
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}::text`,
