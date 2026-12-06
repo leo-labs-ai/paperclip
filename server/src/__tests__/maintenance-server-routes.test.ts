@@ -914,10 +914,12 @@ describeDatabase("assembled maintenance server production wiring", () => {
           headers: { "x-paperclip-cloud-runtime-identity": assertion }, signal: AbortSignal.timeout(10_000),
         });
         expect(claimed.status).toBe(200); expect((await claimed.json()).warmStandby).toBeUndefined();
-        await server.advance(30_000); const afterClaim = await server.settled();
+        await server.advance(30_000);
+        // Activation starts clock-driven work such as plugin reconciliation.
+        const afterClaim = await settleClock(server);
         expect(afterClaim.idle.active).toBe(0);
         expect(server.proxy.queries.length).toBeGreaterThan(before);
-        await server.advance(30_000); await server.settled();
+        await server.advance(30_000); await settleClock(server);
         const resumedQueries = server.proxy.queries.slice(before).map(query => query.sql);
         expect(resumedQueries.some(sql => sql.includes('"heartbeat_runs"."log_store" ='))).toBe(true);
         expect(resumedQueries.some(sql => sql.includes("pg_column_size(result_json)"))).toBe(true);
