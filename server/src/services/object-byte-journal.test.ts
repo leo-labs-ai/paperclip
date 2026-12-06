@@ -25,6 +25,8 @@ function storage() {
   const conflict = () => Object.assign(new Error("conflict"), { name: "PreconditionFailed" });
   const provider: StorageProvider = {
     id: "s3",
+    backendId: "s3:test:paperclip:",
+    shared: true,
     async getObject({ objectKey, signal }) {
       signal?.throwIfAborted();
       calls.get++;
