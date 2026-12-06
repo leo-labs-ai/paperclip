@@ -16,6 +16,8 @@ function countingStorage(getLatencyMs: number | ((objectKey: string) => number) 
   const etag = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
   const provider: StorageProvider = {
     id: "s3",
+    backendId: "s3:test:paperclip:",
+    shared: true,
     async putObject() {
       throw new Error("unconditional PUT forbidden");
     },

@@ -29,6 +29,8 @@ function memoryProvider(): StorageProvider {
   const etag = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
   return {
     id: "s3",
+    backendId: "s3:test:paperclip:",
+    shared: true,
     async putObject() { throw new Error("unconditional object write"); },
     async putObjectConditional(input) {
       const old = objects.get(input.objectKey);
