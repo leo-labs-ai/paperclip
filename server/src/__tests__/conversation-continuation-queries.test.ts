@@ -128,6 +128,8 @@ describeDb("conversation continuation indexable predicates", () => {
     });
     expect(plan).not.toMatch(/Seq Scan on heartbeat_runs/);
     expect(plan).toMatch(/heartbeat_runs_company_native_issue/);
+    expect(plan).toMatch(/Index Cond: .*native_issue_id = /);
+    expect(plan).not.toMatch(/native_issue_id\)::text/);
     const runId = randomUUID();
     const pkPlan = await db.execute(sql`explain select 1 from heartbeat_runs where ${runIdMatchesEvidence(sql`${JSON.stringify({ runId })}::jsonb`)}`);
     expect((pkPlan as unknown as Array<Record<string, string>>).map((r) => r["QUERY PLAN"]).join("\n")).toMatch(/heartbeat_runs_pkey/);
