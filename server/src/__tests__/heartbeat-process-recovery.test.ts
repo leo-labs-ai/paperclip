@@ -1925,21 +1925,26 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
             const [other] = await db.insert(agents).values({ companyId, name: "Other worker", role: "engineer",
               adapterType: "codex_local" }).returning();
             const actorRunId = randomUUID();
-            await db.insert(heartbeatRuns).values({ id: actorRunId, companyId, agentId, status: "running", contextSnapshot: {} });
+            const otherRunId = randomUUID();
+            await db.insert(heartbeatRuns).values([
+              { id: actorRunId, companyId, agentId, status: "running", contextSnapshot: {} },
+              { id: otherRunId, companyId, agentId: other!.id, status: "running", contextSnapshot: {} },
+            ]);
             // Neither a rejected checkout nor stale checkout adoption may erase
             // the exact pending retry claim, including mixed checkout owners.
             for (const checkoutRunId of [null, runId, sourceRunId]) {
               await db.update(issues).set({ checkoutRunId }).where(eq(issues.id, issueId));
               expect(await svc.clearExecutionRunIfTerminal(issueId)).toBe(false);
               expect(await svc.clearCheckoutRunIfTerminal(issueId)).toBe(false);
-              await expect(svc.checkout(issueId, other!.id, ["in_progress"], actorRunId)).rejects.toMatchObject({ status: 409 });
-              await expect(svc.assertCheckoutOwner(issueId, other!.id, actorRunId)).rejects.toMatchObject({ status: 409 });
+              await expect(svc.checkout(issueId, other!.id, ["in_progress"], otherRunId)).rejects.toMatchObject({ status: 409 });
+              await expect(svc.assertCheckoutOwner(issueId, other!.id, otherRunId)).rejects.toMatchObject({ status: 409 });
               await expect(svc.checkout(issueId, agentId, ["in_progress"], actorRunId)).rejects.toMatchObject({ status: 409 });
               await expect(svc.assertCheckoutOwner(issueId, agentId, actorRunId)).rejects.toMatchObject({ status: 409 });
               expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId).toBe(runId);
             }
             await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
-            await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, actorRunId));
+            await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() })
+              .where(inArray(heartbeatRuns.id, [actorRunId, otherRunId]));
           }
           await heartbeat.sweepStaleIssueLocks();
           expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId).toBe(runId);
