@@ -462,6 +462,9 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   ).as("interruption_run_candidates");
   const latestRuns = db.select({ id: candidates.id }).from(candidates)
     .orderBy(desc(candidates.createdAt), desc(candidates.id)).limit(1).as("latest_interruption_runs");
+  // The empty JSON path reads the whole value. OFFSET 0 keeps PostgreSQL
+  // from inlining it and decompressing the same selected run for every field.
+  const resultJson = sql`run_json.result_json`;
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
   const isRetryWait = sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}') = 'string', false)`;
   const agentIds = selected.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []);
@@ -515,40 +518,42 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
       nativeFinalizationRetryPending: savedResultRetryPendingCondition(),
       // The run whose resultJson supplied providerFailure. A scheduled retry
       // shows its predecessor's reason, so redaction must use that run's registry.
-      providerFailureRunId: sql<string>`case when ${heartbeatRuns.resultJson}->'providerFailure' is null
+      providerFailureRunId: sql<string>`case when ${resultJson}->'providerFailure' is null
         and ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
         then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
       // The run whose resultJson supplied setupCommandFailure (a scheduled retry shows its predecessor's).
-      setupFailureRunId: sql<string>`case when ${heartbeatRuns.resultJson}->'setupCommandFailure' is null
+      setupFailureRunId: sql<string>`case when ${resultJson}->'setupCommandFailure' is null
         and ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
         then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
-      resultJson: sql<Record<string, unknown>>`${runStopPresentationJson(heartbeatRuns.resultJson)} || jsonb_build_object('configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
-        'stopReason', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'stopReason'`, 80)},
-        'timeoutSource', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'timeoutSource'`, 80)},
-        'timeoutFired', coalesce(${heartbeatRuns.resultJson}->'timeoutFired' = 'true'::jsonb, false),
-        'projectAccessDenied', ${heartbeatRuns.resultJson}->'projectAccessDenied',
-        'cancelledByActorType', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'cancelledByActorType'`, 32)},
-        'cancelledByUserId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'cancelledByUserId'`, 160)},
-        'queuedCommentInterruptQueueId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'queuedCommentInterruptQueueId'`, 160)},
+      resultJson: sql<Record<string, unknown>>`${runStopPresentationJson(resultJson)} || jsonb_build_object('configurationIncomplete', ${resultJson}->'configurationIncomplete',
+        'stopReason', ${boundedJsonString(sql`${resultJson}->'stopReason'`, 80)},
+        'timeoutSource', ${boundedJsonString(sql`${resultJson}->'timeoutSource'`, 80)},
+        'timeoutFired', coalesce(${resultJson}->'timeoutFired' = 'true'::jsonb, false),
+        'projectAccessDenied', ${resultJson}->'projectAccessDenied',
+        'cancelledByActorType', ${boundedJsonString(sql`${resultJson}->'cancelledByActorType'`, 32)},
+        'cancelledByUserId', ${boundedJsonString(sql`${resultJson}->'cancelledByUserId'`, 160)},
+        'queuedCommentInterruptQueueId', ${boundedJsonString(sql`${resultJson}->'queuedCommentInterruptQueueId'`, 160)},
         'nativeCancellation', jsonb_build_object(
-          'schema', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'schema'`, 64)},
-          'runId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'runId'`, 160)},
-          'companyId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'companyId'`, 160)},
-          'issueId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'issueId'`, 160)},
-          'scope', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'scope'`, 32)},
-          'reasonCode', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'reasonCode'`, 64)},
-          'dispatchState', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'dispatchState'`, 32)},
-          'dispatched', coalesce(${heartbeatRuns.resultJson}->'nativeCancellation'->'dispatched' = 'true'::jsonb, false),
-          'intentAuditId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'intentAuditId'`, 160)},
-          'acknowledgementAuditId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'acknowledgementAuditId'`, 160)}),
-        'providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', case when ${heartbeatRuns.status} = 'scheduled_retry'
+          'schema', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'schema'`, 64)},
+          'runId', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'runId'`, 160)},
+          'companyId', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'companyId'`, 160)},
+          'issueId', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'issueId'`, 160)},
+          'scope', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'scope'`, 32)},
+          'reasonCode', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'reasonCode'`, 64)},
+          'dispatchState', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'dispatchState'`, 32)},
+          'dispatched', coalesce(${resultJson}->'nativeCancellation'->'dispatched' = 'true'::jsonb, false),
+          'intentAuditId', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'intentAuditId'`, 160)},
+          'acknowledgementAuditId', ${boundedJsonString(sql`${resultJson}->'nativeCancellation'->'acknowledgementAuditId'`, 160)}),
+        'providerFailure', coalesce(${resultJson}->'providerFailure', case when ${heartbeatRuns.status} = 'scheduled_retry'
           then (select predecessor.result_json->'providerFailure' from ${heartbeatRuns} predecessor
             where predecessor.company_id = ${heartbeatRuns.companyId} and predecessor.id = ${heartbeatRuns.retryOfRunId}) end),
-        'setupCommandFailure', coalesce(${heartbeatRuns.resultJson}->'setupCommandFailure', case when ${heartbeatRuns.status} = 'scheduled_retry'
+        'setupCommandFailure', coalesce(${resultJson}->'setupCommandFailure', case when ${heartbeatRuns.status} = 'scheduled_retry'
           then (select predecessor.result_json->'setupCommandFailure' from ${heartbeatRuns} predecessor
             where predecessor.company_id = ${heartbeatRuns.companyId} and predecessor.id = ${heartbeatRuns.retryOfRunId}
               and predecessor.error_code = 'setup_failed') end))`.as("result_json"),
-    }).from(requested).innerJoinLateral(latestRuns, sql`true`).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, latestRuns.id)))
+    }).from(requested).innerJoinLateral(latestRuns, sql`true`)
+      .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, latestRuns.id)))
+      .innerJoinLateral(sql`(select ${heartbeatRuns.resultJson} #> '{}' as result_json offset 0) run_json`, sql`true`)
       .leftJoin(agents, and(eq(agents.companyId, heartbeatRuns.companyId), eq(agents.id, heartbeatRuns.agentId)))
       .orderBy(requestedIssueId),
     // Keep at most two candidates per task: latest Retry and latest other input.
