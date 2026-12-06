@@ -68,15 +68,17 @@ export function createPostgresProtocolObserver(onQuery: (query: ObservedQuery) =
 }
 
 export async function startMaintenancePostgresProxy(databaseUrl: string, captureQueryTimes = false) {
-  const upstream = new URL(databaseUrl), queries: ObservedQuery[] = [], errors: Error[] = [];
+  const upstream = new URL(databaseUrl), queries: (ObservedQuery & { connectionId: number })[] = [], errors: Error[] = [];
   const frames = { Query: 0, Parse: 0, Bind: 0, Execute: 0, Sync: 0, Terminate: 0 };
   const transport = { connectionsOpened: 0, connectionsClosed: 0, frontendBytes: 0, backendBytes: 0 };
   const sockets = new Set<Socket>(), observers = new Set<ReturnType<typeof createPostgresProtocolObserver>>();
   const server = createServer(client => {
-    transport.connectionsOpened++;
+    const connectionId = ++transport.connectionsOpened;
     client.once("close", () => { transport.connectionsClosed++; });
     const target = createConnection({ host: upstream.hostname, port: Number(upstream.port) || 5432 });
-    const observer = createPostgresProtocolObserver(query => queries.push(captureQueryTimes ? { ...query, at: Date.now() } : query), type => {
+    const observer = createPostgresProtocolObserver(query => queries.push({
+      ...query, connectionId, ...(captureQueryTimes ? { at: Date.now() } : {}),
+    }), type => {
       if (type === "Q") frames.Query++; else if (type === "P") frames.Parse++; else if (type === "B") frames.Bind++;
       else if (type === "E") frames.Execute++; else if (type === "S") frames.Sync++; else if (type === "X") frames.Terminate++;
     });

@@ -172,9 +172,13 @@ describeDatabase("assembled maintenance server production wiring", () => {
       await server.updateIssue({ id: issue!.id, status: "done" }); await settleClock(server);
       const quiet = server.proxy.queries.length;
       for (let step = 0; step < 4; step++) { await server.advance(30_000); await settleClock(server); }
-      // The controller instance lease may check once more that the boot no longer holds the
-      // run's stamped records, then stops (it renews only while the boot holds work).
-      expect(server.proxy.queries.slice(quiet).filter(query => !query.sql.includes("controller_instances"))).toEqual([]);
+      // The controller checks its stamped records using a dedicated pool. A new
+      // connection can load PostgreSQL types before that last ownership check.
+      const tail = server.proxy.queries.slice(quiet);
+      const leaseChecks = tail.filter(query => query.sql.trimStart().startsWith("insert into controller_instances "));
+      const leaseConnections = new Set(leaseChecks.map(query => query.connectionId));
+      expect(tail.filter(query => !leaseChecks.includes(query)
+        && !(leaseConnections.has(query.connectionId) && query.sql.includes("from pg_catalog.pg_type a")))).toEqual([]);
       const leaseIdle = server.proxy.queries.length;
       for (let step = 0; step < 2; step++) { await server.advance(30_000); await settleClock(server); }
       expect(server.proxy.queries.length).toBe(leaseIdle);
