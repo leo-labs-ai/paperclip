@@ -47,6 +47,14 @@ async function settleClock(server: Awaited<ReturnType<typeof startMaintenanceSer
   }
   return server.settled();
 }
+async function settleBootRetention(server: Awaited<ReturnType<typeof startMaintenanceServer>>) {
+  // Finish the one-time boot sweep before measuring an idle window.
+  await server.freeze();
+  for (let step = 0; step < 2; step++) {
+    await server.advance(30_000);
+    await server.settled();
+  }
+}
 function receipt(queries: Array<{ protocol: string; sql: string; fingerprint: string }>) {
   const groups = new Map<string, { fingerprint: string; protocol: string; calls: number; tables: string[] }>();
   for (const query of queries) {
@@ -74,7 +82,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true });
     try {
       if (state !== "empty") await server.api("PATCH", "/instance/settings/experimental", { enableExternalObjects: true, enableStatusCards: true });
-      await settleClock(server); await server.freeze();
+      await settleClock(server); await settleBootRetention(server);
       const before = await server.snapshot(), queryCount = server.proxy.queries.length, frames = server.proxy.frames, transport = server.proxy.transport;
       expect(before.startup.phase).toBe("ready"); expect(before.idle.active).toBe(0);
       await server.realtime();
@@ -139,7 +147,10 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const [waiting] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
       expect(waiting).toMatchObject({ status: "deferred_issue_execution", run_id: null, reason: "issue_tree_hold_active" });
       const beforeGrace = server.proxy.queries.length;
-      await server.realtime(); await delay(31_000); await server.freeze(); await settleClock(server);
+      await server.realtime();
+      // Keep the clock aligned with PostgreSQL for subsequent controller-lease checks.
+      await delay(61_000);
+      await server.freeze(); await settleClock(server);
       const grace = receipt(server.proxy.queries.slice(beforeGrace));
       const [parked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
       expect(parked).toEqual(waiting);
@@ -177,7 +188,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true, suppressed: true });
     const fixture = createDb(databaseUrl, { maxConnections: 1 });
     try {
-      await server.settled();
+      await server.settled(); await settleBootRetention(server);
       const company = await server.api<{ id: string }>("POST", "/companies", { name: "Admission reconstruction" });
       const { leaseId } = await server.createOrphanLease(company.id);
       await server.advance(1_000); await settleClock(server);
@@ -354,7 +365,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
     const server = await startMaintenanceServer(databaseUrl, { enabled: false, clock: true });
     try {
       await server.settled();
-      await server.freeze();
+      await settleBootRetention(server);
       const baseline = server.proxy.queries.length, start = (await server.snapshot()).now;
       for (let step = 0; step < 240; step++) {
         await server.advance(30_000);
@@ -490,8 +501,11 @@ describeDatabase("assembled maintenance server production wiring", () => {
         expect(waiting).toMatchObject({ company_id: company.id, is_terminal: false, last_resolved_at: null });
         const draining = server.proxy.queries.length;
         for (let step = 0; step < 4; step++) { await server.advance(30_000); await server.settled(10); }
-        expect(server.proxy.queries.length).toBe(draining);
+        expect(server.proxy.queries.slice(draining).map(query => query.sql)).toEqual([]);
         await server.resume(); await server.advance(30_000); await server.settled();
+        const retentionSweeps = server.proxy.queries.slice(draining)
+          .filter(query => query.sql.includes("pg_column_size(result_json)"));
+        expect(retentionSweeps).toHaveLength(1);
         const [resolved] = await fixture.$client`select eo.company_id, eo.is_terminal, eo.status_key, floor(extract(epoch from eo.last_resolved_at) * 1000)::float8 as resolved_ms from external_objects eo
           join external_object_mentions em on em.object_id=eo.id where em.source_issue_id=${issue.id}`;
         expect(resolved).toMatchObject({ company_id: company.id, is_terminal: true, status_key: "merged", resolved_ms: expect.any(Number) });
@@ -580,7 +594,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         origin: origin, signPrivateKey: signing.privateKey.export({ format: "jwk" }).d!,
         sealPrivateKey: sealing.privateKey.export({ format: "jwk" }).d!,
       } });
-        await server.settled(); expect(requests).toEqual([]);
+        await server.settled(); await settleBootRetention(server); expect(requests).toEqual([]);
         const company = await server.api<{ id: string }>("POST", "/companies", { name: "GitHub event ingress" });
         const [application] = await fixture.insert(toolApplications).values({ companyId: company.id, applicationKey: randomUUID(), name: "GitHub", type: "mcp_http", status: "active" }).returning();
         const [connection] = await fixture.insert(toolConnections).values({ companyId: company.id, applicationId: application!.id,
@@ -887,7 +901,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         for (let step = 0; step < 240; step++) { await server.advance(30_000); await server.settled(10, 1); }
         const health = await fetch(`http://127.0.0.1:${server.port}/api/health`, { signal: AbortSignal.timeout(10_000) });
         expect(health.status).toBe(200); expect(await health.json()).toMatchObject({ warmStandby: true });
-        expect(server.proxy.queries.length).toBe(before);
+        expect(server.proxy.queries.slice(before).map(query => query.sql)).toEqual([]);
         expect(storageRequests).toEqual([]);
         expect((await server.snapshot()).network.nonDatabaseConnections).toBe(0);
         const now = Math.floor((await server.snapshot()).now / 1000);
@@ -903,6 +917,10 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await server.advance(30_000); const afterClaim = await server.settled();
         expect(afterClaim.idle.active).toBe(0);
         expect(server.proxy.queries.length).toBeGreaterThan(before);
+        await server.advance(30_000); await server.settled();
+        const resumedQueries = server.proxy.queries.slice(before).map(query => query.sql);
+        expect(resumedQueries.some(sql => sql.includes('"heartbeat_runs"."log_store" ='))).toBe(true);
+        expect(resumedQueries.some(sql => sql.includes("pg_column_size(result_json)"))).toBe(true);
         const fixture = createDb(databaseUrl, { maxConnections: 1 });
         try {
           const [transfers] = await fixture.$client`select count(*)::integer as count from company_transfer_runs`;
