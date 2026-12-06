@@ -27,10 +27,10 @@
 // What this module guarantees instead is `instrumentationReady`: the SDK has
 // started (or failed and logged) before that promise resolves. index.ts
 // awaits it at the top of `startServer()`, so tracing is active before any
-// DB connection is opened or the HTTP server is constructed — the patching
-// that matters happens at call time, not import time. Spans are flushed on
-// exit via `shutdownInstrumentation()`, which index.ts awaits in its signal
-// handler before `process.exit`.
+// DB connection is opened or the HTTP server is constructed. The bootstrap
+// gives the HTTP hook a chance to patch the already-loaded built-in before
+// that listener is created. index.ts awaits `shutdownInstrumentation()` in
+// its signal handler to flush spans before `process.exit`.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -560,6 +560,11 @@ async function bootstrapOtel(endpoint: string): Promise<void> {
     // two paths share a single flush.
     process.once("SIGTERM", () => void shutdownInstrumentation());
     process.once("SIGINT", () => void shutdownInstrumentation());
+
+    // Static ESM imports can load HTTP before the SDK installs its hooks.
+    // Requiring it now lets the SDK wrap Server.prototype.emit on the same
+    // built-in Server used by the existing imports.
+    createRequire(import.meta.url)("node:http");
   } catch (err) {
     // The exact-version gate above already confirmed every checked package is
     // installed at the declared version, so only a load failure after that

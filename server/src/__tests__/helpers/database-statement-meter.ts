@@ -19,8 +19,9 @@ export function meterDatabaseStatements(db: Db, databaseUrl: string) {
   const sockets = new Set<net.Socket>();
   const connect = net.Socket.prototype.connect as Method;
   net.Socket.prototype.connect = function (this: net.Socket, ...args: unknown[]) {
-    const first = args[0] as number | { port?: number } | undefined;
-    if ((typeof first === "object" ? first?.port : first) === port) sockets.add(this);
+    // net.connect passes a normalized [options, callback] pair to the socket.
+    const options = (Array.isArray(args[0]) ? args[0][0] : args[0]) as number | { port?: number } | undefined;
+    if ((typeof options === "object" ? options?.port : options) === port) sockets.add(this);
     return Reflect.apply(connect, this, args);
   } as typeof net.Socket.prototype.connect;
 

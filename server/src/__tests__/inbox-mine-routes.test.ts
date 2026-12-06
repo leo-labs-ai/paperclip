@@ -4,7 +4,7 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { agents, authUsers, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
+import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -86,7 +86,9 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       view: "index", sortField: "updated", sortDir: "desc", limit: 100,
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     }).expect(200);
-    const failures = await request(app).get(`/api/companies/${f.companyId}/heartbeat-runs`)
+    const runsPath = `/api/companies/${f.companyId}/heartbeat-runs`;
+    const recent = await request(app).get(runsPath).query({ summary: true, limit: 200 }).expect(200);
+    const failures = await request(app).get(runsPath)
       .query({ summary: true, latestFailuresOnly: true, limit: 200 }).expect(200);
     const parent = await request(app).get(`/api/companies/${f.companyId}/issues`)
       .query({ view: "index", ids: archivedParent.id, includeRoutineExecutions: true, limit: 100 }).expect(200);
@@ -96,6 +98,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
 
     expect(snapshot.userId).toBe(f.userId);
     expect(snapshot.issues).toEqual(index.body);
+    expect(failures.body).toEqual(latestFailedRunsByAgent(recent.body as InboxMineSnapshot["failureRuns"]));
     expect(snapshot.failureRuns).toEqual(failures.body);
     expect(sortedContext(snapshot.contextIssues)).toEqual(sortedContext([...parent.body, ...rich.body]));
     expect(snapshot.failureIssueIds).toEqual(failureIds);
@@ -214,14 +217,14 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       companyId: f.companyId, name: `Bounded run agent ${index}`, adapterType: "process",
     }))).returning();
     await ctx.db.insert(heartbeatRuns).values(runAgents.map((agent, index) => ({
-      companyId: f.companyId, agentId: agent.id, status: "failed",
+      companyId: f.companyId, agentId: agent.id, status: index === 204 ? "succeeded" : index === 203 ? "timed_out" : "failed",
       createdAt: new Date(Date.UTC(2026, 10, 1, 0, index)),
     })));
     const app = appFor(f.userId);
     const snapshot = (await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200)).body as InboxMineSnapshot;
     expect(snapshot.issues.map(row => row.id)).toEqual([...ids].reverse().slice(0, 100));
-    expect(snapshot.failureRuns).toHaveLength(200);
-    expect(snapshot.failureRuns.map(run => run.agentId)).not.toContain(runAgents[0]!.id);
+    expect(snapshot.failureRuns.map(run => run.agentId)).toEqual(runAgents.slice(5, 204).reverse().map(agent => agent.id));
+    expect(snapshot.failureRuns[0]?.status).toBe("timed_out");
     for (const query of [{ limit: 1000 }, { ids: ids[0] }, { userId: "other-user" }, { view: "rows" }]) {
       await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).query(query).expect(400);
     }

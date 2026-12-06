@@ -59,7 +59,7 @@ function callbacks(db: Db) {
     recovery: { reconcileLegacyContinuation: vi.fn<Dependencies["recovery"]["reconcileLegacyContinuation"]>(), reconcileResolvedDependencyWakeBackstop: vi.fn<Dependencies["recovery"]["reconcileResolvedDependencyWakeBackstop"]>() },
     getCurrentUserRedactionOptions: lifecycleDeps.getCurrentUserRedactionOptions,
     budgetHooks: {},
-    runLogStore: { finalize: vi.fn<Dependencies["runLogStore"]["finalize"]>(async () => ({ bytes: 123, sha256: "log-hash", compressed: true })) },
+    runLogStore: { finalize: vi.fn<Dependencies["runLogStore"]["finalize"]>(async () => ({ bytes: 123, sha256: "log-hash", compressed: true, logRef: "run-1.ndjson.gz" })) },
     traceStore: { finalize: vi.fn<Dependencies["traceStore"]["finalize"]>() },
     processRunCancellationSettlements: new Map<string, { settled: Promise<void>; failed: boolean }>(),
     failedProcessRunCancellations: new Map<string, { settled: Promise<void>; failed: boolean }>(),

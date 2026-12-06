@@ -388,4 +388,15 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       .where(eq(decisionQueueItems.companyId, companies.budgets!.companyId));
     expect(seeded.length).toBeGreaterThanOrEqual(30);
   }, 120_000);
+
+  it("does not sum the spend of the budget policies for the feed either", async () => {
+    const feedCost = async (company: ReviewAttentionFixture) => {
+      const options = { userId: company.userId, actor: actorOf(company), limit: 50 };
+      await attentionService(db).list(company.companyId, options);
+      return metered(() => attentionService(db).list(company.companyId, options));
+    };
+    const [plain, budgets] = [await feedCost(companies.plain!), await feedCost(companies.budgets!)];
+    expect(budgets.result.items.length).toBeGreaterThan(0);
+    expect(budgets.statements).toBe(plain.statements);
+  }, 120_000);
 });
