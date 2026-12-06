@@ -126,7 +126,8 @@ describeDatabase("assembled maintenance server production wiring", () => {
     } finally { await server.stop(); await fixture.$client.end(); }
   });
 
-  maintenanceTest.concurrent("releases an ordinary held task Retry into one real process execution", async ({ databaseUrl, expect }) => {
+  // The outer deadline covers server boot, 91 real seconds parked, and Retry execution.
+  maintenanceTest.concurrent("releases an ordinary held task Retry into one real process execution", { timeout: 240_000 }, async ({ databaseUrl, expect }) => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true });
     const fixture = createDb(databaseUrl, { maxConnections: 1 });
     try {
@@ -186,7 +187,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         requestId: retry.requestId, waiting, grace, parked, executed, count: count!.count, parkedRealMs: 30_000, parkedQueries: 0, settledClockMs: 120_000, settledQueries: 0,
         boundary: "actual Retry and subtree release HTTP, wakeAgents false, real clock through process/controller authority, real local process, no outcome seeded", frames: server.proxy.frames }, null, 2));
     } finally { await server.stop(); await fixture.$client.end(); }
-  }, 150_000);
+  });
 
   maintenanceTest.concurrent("reconstructs residual work from a normal scheduler-admission change after suppression", async ({ databaseUrl, expect }) => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true, suppressed: true });
