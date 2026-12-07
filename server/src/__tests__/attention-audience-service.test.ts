@@ -23,7 +23,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
-import { attentionService } from "../services/attention.js";
+import { attentionService, MAX_INSTIGATOR_CHAIN_DEPTH, resolveIssueAudienceContextMap } from "../services/attention.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -338,6 +338,34 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
 
     const dottaMine = await list(companyId, DOTTA, "mine");
     expect(dottaMine.items.some((item) => item.subject.id === childCard)).toBe(false);
+  });
+
+  it("bounds each task's instigator walk and keeps it within the company", async () => {
+    const { companyId, workerId } = await seedCompany("DEP");
+    const foreign = await seedCompany("FOR");
+    const root = await insertIssue({ companyId, createdByUserId: SCOTT });
+    const descendants = Array.from({ length: MAX_INSTIGATOR_CHAIN_DEPTH + 1 }, () => randomUUID());
+    await db.insert(issues).values(descendants.map((id, index) => ({
+      id, companyId, title: `Descendant ${index + 1}`,
+      parentId: index === 0 ? root : descendants[index - 1], createdByAgentId: workerId,
+    })));
+    const atLimit = descendants[MAX_INSTIGATOR_CHAIN_DEPTH - 1]!;
+    const beyondLimit = descendants[MAX_INSTIGATOR_CHAIN_DEPTH]!;
+    const nearer = await insertIssue({ companyId, parentId: root, createdByUserId: DOTTA });
+    const underNearer = await insertIssue({ companyId, parentId: nearer, createdByAgentId: workerId });
+    const cycle = await insertIssue({ companyId, createdByAgentId: workerId });
+    await db.update(issues).set({ parentId: cycle }).where(eq(issues.id, cycle));
+    const foreignRoot = await insertIssue({ companyId: foreign.companyId, createdByUserId: DOTTA });
+    const foreignParent = await insertIssue({ companyId, parentId: foreignRoot, createdByAgentId: workerId });
+
+    const contexts = await resolveIssueAudienceContextMap(db, companyId,
+      [atLimit, beyondLimit, root, underNearer, cycle, foreignParent, foreignRoot]);
+    expect(contexts.get(atLimit)?.instigatorUserId).toBe(SCOTT);
+    expect(contexts.get(beyondLimit)?.instigatorUserId).toBeNull();
+    expect(contexts.get(underNearer)?.instigatorUserId).toBe(DOTTA);
+    expect(contexts.get(cycle)?.instigatorUserId).toBeNull();
+    expect(contexts.get(foreignParent)?.instigatorUserId).toBeNull();
+    expect(contexts.get(foreignRoot)?.issueStatus).toBeNull();
   });
 
   // PAP-749 task 1b: one badge (For you only, no day boundary) and Claim.
