@@ -42,7 +42,10 @@ export function externalConversationStateSql() {
 }
 
 export function nonIdleSlackIssueCondition() {
-  return sql`${externalConversationStateSql()} is distinct from 'waiting'`;
+  // Only an in-review issue can have an idle conversation. Skip the subquery for other statuses.
+  return sql<boolean>`case when ${issues.status} = 'in_review'
+    then ${externalConversationStateSql()} is distinct from 'waiting'
+    else true end`;
 }
 
 /** Called inside message admission while its transaction owns the issue lock. */

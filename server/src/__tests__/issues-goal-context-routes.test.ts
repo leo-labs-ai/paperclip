@@ -303,6 +303,7 @@ describe("issue goal context routes", () => {
     const res = await request(createApp()).get("/api/issues/11111111-1111-4111-8111-111111111111");
 
     expect(res.status).toBe(200);
+    expect(res.headers["server-timing"]).toMatch(/issue_interruption;dur=/);
     expect(res.body.goalId).toBe(projectGoal.id);
     expect(res.body.goal).toEqual(
       expect.objectContaining({
