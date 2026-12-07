@@ -3597,7 +3597,7 @@ type IssueBlockerAttentionAgentRow = {
 
 async function activeRunMapForIssues(
   dbOrTx: any,
-  issueRows: Array<Pick<IssueRow, "executionRunId">>,
+  issueRows: ReadonlyArray<Pick<IssueRow, "companyId" | "executionRunId">>,
 ): Promise<Map<string, IssueActiveRunRow>> {
   const map = new Map<string, IssueActiveRunRow>();
   const runIds = issueRows
@@ -6859,7 +6859,7 @@ async function listBlockedInboxIssues(
     IssueWithLabelsAndRun & {
       blockedBy?: IssueRelationIssueSummary[];
       blockerAttention?: IssueBlockerAttention;
-      reviewAttention?: IssueReviewAttention;
+      reviewAttention: IssueReviewAttention;
       blockedInboxAttention: IssueBlockedInboxAttention;
       liveDescendantCount?: number;
       lastActivityAt: Date;
