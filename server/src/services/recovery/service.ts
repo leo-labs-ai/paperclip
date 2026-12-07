@@ -39,6 +39,7 @@ import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
   LEGACY_DISPOSITION_REPAIR_INSTRUCTION, type LegacyDispositionEpisode,
 } from "./legacy-continuation.js";
+import { latestRecoveryActionRun, type DispositionRepairRun } from "./disposition-repair-run.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
@@ -412,7 +413,7 @@ function recoveryCauseTitle(cause: StrandedRecoveryCause) {
 
 function recoveryNoticeMetadata(input: {
   cause: string;
-  latestRun: LatestIssueRun;
+  latestRun: Pick<NonNullable<LatestIssueRun>, "id" | "status"> | null;
   recoveryActionId?: string | null;
   previousStatus: string;
   recoveryOwner?: Pick<typeof agents.$inferSelect, "id" | "name"> | null;
@@ -3327,7 +3328,7 @@ export function recoveryService(
     return updated;
   }
 
-  function readDispositionRepairAttempt(latestRun: LatestIssueRun) {
+  function readDispositionRepairAttempt(latestRun: DispositionRepairRun | null) {
     if (!latestRun) return null;
     const context = parseObject(latestRun.contextSnapshot);
     if (
@@ -3380,7 +3381,7 @@ export function recoveryService(
 
   async function ensureDispositionRepairAction(input: {
     issue: RecoveryIssue;
-    latestRun: LatestIssueRun;
+    latestRun: DispositionRepairRun | null;
     fingerprint: string;
     attemptCount: number;
     legacyEpisode?: LegacyDispositionEpisode;
@@ -3458,7 +3459,7 @@ export function recoveryService(
 
   async function scheduleDispositionRepairAttempt(input: {
     issue: RecoveryIssue;
-    latestRun: LatestIssueRun;
+    latestRun: DispositionRepairRun | null;
     action: Awaited<ReturnType<typeof ensureDispositionRepairAction>>;
     fingerprint: string;
     attempt: number;
@@ -3468,8 +3469,12 @@ export function recoveryService(
     if (!agentId) return null;
     // Preserve the initiating identity on the durable row, including while a
     // delayed repair is waiting to dispatch. Never substitute the issue owner.
-    const sourceRun = input.latestRun?.id ? await db.select()
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)))
+    const sourceRun = input.latestRun?.id ? await db.select({
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
+      scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)))
       .limit(1).then(rows => rows[0]) : null;
     const timing = dispositionRepairDelayMs(input.attempt, input.fingerprint);
     const now = new Date();
@@ -3672,23 +3677,6 @@ export function recoveryService(
     return scheduledRun;
   }
 
-  async function latestRecoveryActionRun(
-    action: typeof issueRecoveryActions.$inferSelect,
-  ) {
-    return db
-      .select()
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, action.companyId),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' = ${action.id}`,
-        ),
-      )
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-  }
-
   async function sourceHasNewPathOutsideRecoveryAction(
     action: typeof issueRecoveryActions.$inferSelect,
   ) {
@@ -3880,7 +3868,7 @@ export function recoveryService(
           continue;
         }
 
-        const latestRun = await latestRecoveryActionRun(action);
+        const [latestRun = null] = await latestRecoveryActionRun(db, action);
         const persistedAttempt = Math.max(
           action.attemptCount,
           Math.max(
@@ -3920,7 +3908,7 @@ export function recoveryService(
 
   async function escalateDispositionRepair(input: {
     issue: RecoveryIssue;
-    latestRun: LatestIssueRun;
+    latestRun: DispositionRepairRun | null;
     fingerprint: string;
     attemptCount: number;
     terminalReason: string;
@@ -4146,7 +4134,7 @@ export function recoveryService(
 
   async function reconcileDispositionRepair(
     issue: Pick<RecoveryIssue, "id" | "companyId">,
-    latestRun: LatestIssueRun,
+    latestRun: DispositionRepairRun | null,
     options: { historicalAttemptCount?: number; legacyEpisode?: LegacyDispositionEpisode } = {},
   ): Promise<"queued" | "escalated" | "covered" | "skipped"> {
     const current = await db

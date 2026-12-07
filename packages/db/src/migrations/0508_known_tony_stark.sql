@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_company_recovery_action_created_idx" ON "heartbeat_runs" USING btree ("company_id",("context_snapshot" ->> 'recoveryActionId'),"created_at" DESC NULLS FIRST,"id" DESC NULLS FIRST) WHERE ("heartbeat_runs"."context_snapshot" ->> 'recoveryActionId') is not null;
