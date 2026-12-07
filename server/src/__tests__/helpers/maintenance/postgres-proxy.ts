@@ -71,7 +71,7 @@ export async function startMaintenancePostgresProxy(databaseUrl: string, capture
   const upstream = new URL(databaseUrl), queries: (ObservedQuery & { connectionId: number })[] = [], errors: Error[] = [];
   const frames = { Query: 0, Parse: 0, Bind: 0, Execute: 0, Sync: 0, Terminate: 0 };
   const transport = { connectionsOpened: 0, connectionsClosed: 0, frontendBytes: 0, backendBytes: 0 };
-  const sockets = new Set<Socket>(), observers = new Set<ReturnType<typeof createPostgresProtocolObserver>>();
+  const sockets = new Set<Socket>(), observers = new Map<ReturnType<typeof createPostgresProtocolObserver>, number>();
   const server = createServer(client => {
     const connectionId = ++transport.connectionsOpened;
     client.once("close", () => { transport.connectionsClosed++; });
@@ -82,7 +82,7 @@ export async function startMaintenancePostgresProxy(databaseUrl: string, capture
       if (type === "Q") frames.Query++; else if (type === "P") frames.Parse++; else if (type === "B") frames.Bind++;
       else if (type === "E") frames.Execute++; else if (type === "S") frames.Sync++; else if (type === "X") frames.Terminate++;
     });
-    observers.add(observer);
+    observers.set(observer, client.remotePort!);
     for (const socket of [client, target]) {
       sockets.add(socket);
       socket.on("error", error => { errors.push(error); client.destroy(); target.destroy(); });
@@ -101,8 +101,9 @@ export async function startMaintenancePostgresProxy(databaseUrl: string, capture
     url: url.toString(), queries, errors,
     get frames() { return { ...frames }; },
     get transport() { return { ...transport }; },
-    get pending() { return [...observers].reduce((sum, observer) => sum + observer.pending, 0); },
-    get starting() { return [...observers].filter(observer => !observer.ready).length; },
+    get pending() { return [...observers.keys()].reduce((sum, observer) => sum + observer.pending, 0); },
+    get starting() { return [...observers.keys()].filter(observer => !observer.ready).length; },
+    get readyClientPorts() { return [...observers].filter(([observer]) => observer.ready).map(([, port]) => port); },
     async stop() {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

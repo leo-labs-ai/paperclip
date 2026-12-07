@@ -45,7 +45,7 @@ export async function withMaintenanceProvider<T>(provider: HttpServer, run: (ori
   }
 }
 
-type Snapshot = { idle: { active: number; generation: number }; startup: { phase: string }; outgoingHttpRequests: number; network: { nonDatabaseConnections: number; databaseConnections: number; nonDatabaseBytesWritten: number }; now: number;
+type Snapshot = { kind: "snapshot"; idle: { active: number; generation: number }; startup: { phase: string }; outgoingHttpRequests: number; network: { nonDatabaseConnections: number; databaseConnections: number; nonDatabaseBytesWritten: number }; now: number;
   incomingHttp: IncomingHttpSnapshot;
   managed?: { isCloudManaged: boolean; deploymentMode: string; storageProvider: string; apiActivityActive: boolean };
   workCapture?: IdleWorkCaptureSnapshot;
@@ -231,7 +231,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
       for (const request of requests.values()) request.reject(error);
       requests.clear();
     });
-    async function request<T>(command: string, payload: { ms?: number; issueUpdate?: { id: string; status: "done" }; orphanLease?: { companyId: string }; publication?: { companyId: string; scopeDigest: string; backupRoot: string; pendingRoot: string }; github?: { companyId?: string; connectionId?: string; grantId?: string } } = {}): Promise<T> {
+    async function request<T>(command: string, payload: { ms?: number; readyDatabasePorts?: number[]; issueUpdate?: { id: string; status: "done" }; orphanLease?: { companyId: string }; publication?: { companyId: string; scopeDigest: string; backupRoot: string; pendingRoot: string }; github?: { companyId?: string; connectionId?: string; grantId?: string } } = {}): Promise<T> {
       const id = ++requestId;
       const result = new Promise<T>((resolve, reject) => requests.set(id, { resolve, reject }));
       child.send({ id, command, ...payload });
@@ -257,6 +257,18 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
       }
     };
     const port = await withDeadline(ready, 90_000, () => `Maintenance boot timed out: ${output.slice(-12_000)}`);
+    async function advance(ms: number) {
+      const deadline = performance.now() + 30_000;
+      while (performance.now() < deadline) {
+        if (proxy.errors.length) throw new AggregateError(proxy.errors, "PostgreSQL observer failed");
+        if (proxy.starting === 0) {
+          const result = await request<Snapshot | { kind: "advanceBlocked" }>("advance", { ms, readyDatabasePorts: proxy.readyClientPorts });
+          if (result.kind !== "advanceBlocked") return result;
+        }
+        await delay(5);
+      }
+      throw new Error("Maintenance database startup did not finish before clock advance");
+    }
     return {
       proxy, directory, retainedDirectory, port, stop, pid: child.pid, get childGuard() { return childGuard; },
       async api<T>(method: string, route: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
@@ -293,19 +305,10 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
       snapshot: () => request<Snapshot>("snapshot"),
       drain: () => request<Snapshot>("drain"), resume: () => request<Snapshot>("resume"),
       realtime: () => request<Snapshot>("realtime"),
-      async advance(ms: number) {
-        const deadline = performance.now() + 30_000;
-        while (proxy.starting > 0) {
-          if (proxy.errors.length) throw new AggregateError(proxy.errors, "PostgreSQL observer failed");
-          if (performance.now() >= deadline) throw new Error("Maintenance database startup did not finish before clock advance");
-          await delay(5);
-        }
-        if (proxy.errors.length) throw new AggregateError(proxy.errors, "PostgreSQL observer failed");
-        return request<Snapshot>("advance", { ms });
-      },
+      advance,
       freeze: () => request<Snapshot>("freeze"),
       get output() { return output; },
-      async settled(quietMs = 500, deferredStartupHolds = 0, settleOptions: { managedSetupRecovery?: true } = {}) {
+      async settled(quietMs = 500, deferredStartupHolds = 0, settleOptions: { managedSetupRecovery?: true; maxClockAdvanceMs?: number } = {}) {
         // A successful managed health check self-notifies, then reconciles its
         // future deadline on the next existing 30s pass. Observe both passes +
         // 500ms quiet + 500ms margin without changing worker timing/admission.
@@ -315,16 +318,27 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         const diagnosticId = diagnostic ? ++settledDiagnosticId : undefined;
         let failure: { error: unknown } | undefined;
         let previous = -1, quietSince = Date.now();
+        let clockAdvanceRemaining = settleOptions.maxClockAdvanceMs ?? 0;
         try {
           for (const deadline = Date.now() + settleTimeoutMs; Date.now() < deadline;) {
             const snapshot = await request<Snapshot>("snapshot");
             diagnostic?.sample(snapshot, proxy.queries.length, proxy.pending);
             if (proxy.errors.length) throw new AggregateError(proxy.errors, "PostgreSQL observer failed");
-            if (snapshot.idle.active !== deferredStartupHolds || proxy.pending !== 0 || proxy.queries.length !== previous) quietSince = Date.now();
-            previous = proxy.queries.length;
-            if (snapshot.idle.active === deferredStartupHolds && proxy.pending === 0 && Date.now() - quietSince >= quietMs) {
+            const pending = proxy.pending;
+            const queries = proxy.queries.length;
+            const active = snapshot.idle.active !== deferredStartupHolds;
+            if (active || pending !== 0 || queries !== previous) quietSince = Date.now();
+            if (!active && pending === 0 && Date.now() - quietSince >= quietMs) {
               diagnostic?.assertComplete(); return snapshot;
             }
+            // A tracked delivery intent can wait for a reconciliation timer
+            // with no SQL in flight. Drive that timer without skipping I/O.
+            if (active && pending === 0 && queries === previous && clockAdvanceRemaining > 0) {
+              const step = Math.min(1_000, clockAdvanceRemaining);
+              await advance(step);
+              clockAdvanceRemaining -= step;
+            }
+            previous = queries;
             await delay(25);
           }
           const snapshot = await request<Snapshot>("snapshot");

@@ -170,7 +170,8 @@ describeDatabase("assembled maintenance server production wiring", () => {
       expect(executed, JSON.stringify(executed)).toMatchObject({ status: "succeeded", stdout_excerpt: expect.stringContaining("assembled-receipt-proof") });
       const [count] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where context_snapshot->>'taskRetryRequestId'=${retry.requestId}`;
       expect(count!.count).toBe(1);
-      await server.updateIssue({ id: issue!.id, status: "done" }); await settleClock(server);
+      await server.updateIssue({ id: issue!.id, status: "done" });
+      await server.settled(500, 0, { maxClockAdvanceMs: 60_000 });
       const quiet = server.proxy.queries.length;
       for (let step = 0; step < 4; step++) { await server.advance(30_000); await settleClock(server); }
       // The controller checks its stamped records using a dedicated pool. A new
