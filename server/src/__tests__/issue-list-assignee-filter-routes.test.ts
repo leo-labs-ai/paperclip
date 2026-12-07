@@ -316,11 +316,14 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
     });
     const index = await request(app).get(`/api/companies/${companyId}/issues`).query({ view: "index", limit: "20" });
     expect(index.status).toBe(200);
+    expect(index.headers["server-timing"]).toMatch(/issue_list_query;dur=/);
+    expect(index.headers["server-timing"]).not.toMatch(/issue_list_interruption;dur=/);
     expect(index.body).toHaveLength(1);
     expect(index.body[0]).toMatchObject({ id: issueId, listProjection: "index", description: null, activeRecoveryAction: null, successfulRunHandoff: null });
     expect(index.headers.etag).not.toBe(res.headers.etag);
     const detailRows = await request(app).get(`/api/companies/${companyId}/issues`).query({ view: "rows", ids: issueId });
     expect(detailRows.status).toBe(200);
+    expect(detailRows.headers["server-timing"]).toMatch(/issue_list_interruption;dur=/);
     expect(detailRows.body[0]).toMatchObject({ id: issueId, listProjection: "rows", description: null, activeRecoveryAction: { id: recoveryAction.id } });
 
     expect(res.body[0]).not.toHaveProperty("workProducts");

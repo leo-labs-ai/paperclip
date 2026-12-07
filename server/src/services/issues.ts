@@ -1897,7 +1897,7 @@ export function parseStatusFilter(
 
 /** Closed, content-free phases of `issueService.list`, for response timing headers. */
 export type IssueListPhase =
-  | "candidates" | "query" | "labels" | "active_runs" | "user_stats" | "read_stats" | "last_activity"
+  | "candidates" | "query" | "labels" | "active_runs" | "user_stats" | "last_activity"
   | "archives" | "blocked_by" | "live_descendants" | "attention";
 
 export interface IssueListOptions {
@@ -2009,14 +2009,11 @@ type IssueWithLabels = IssueRow & {
 type IssueWithLabelsAndRun = IssueWithLabels & {
   activeRun: IssueActiveRunRow | null;
 };
-type IssueUserCommentStats = {
+type IssueUserStats = {
   issueId: string;
   isUnreadForMe: boolean;
   myLastCommentAt: Date | null;
   lastExternalCommentAt: Date | null;
-};
-type IssueReadStat = {
-  issueId: string;
   myLastReadAt: Date | null;
 };
 type IssueLastActivityStat = {
@@ -3600,7 +3597,7 @@ type IssueBlockerAttentionAgentRow = {
 
 async function activeRunMapForIssues(
   dbOrTx: any,
-  issueRows: IssueWithLabels[],
+  issueRows: Array<Pick<IssueRow, "executionRunId">>,
 ): Promise<Map<string, IssueActiveRunRow>> {
   const map = new Map<string, IssueActiveRunRow>();
   const runIds = issueRows
@@ -5427,24 +5424,24 @@ function withActiveRuns(
   }));
 }
 
-async function userCommentStatsForIssues(
-  dbOrTx: any,
+async function userStatsForIssues(
+  dbOrTx: DbReader,
   companyId: string,
   userId: string,
   issueIds: string[],
-): Promise<IssueUserCommentStats[]> {
-  const stats: IssueUserCommentStats[] = [];
+): Promise<IssueUserStats[]> {
+  const stats: IssueUserStats[] = [];
   for (const issueIdChunk of chunkList(
     issueIds,
     ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
   )) {
-    const rows = await dbOrTx
+    const comments = dbOrTx
       .select({
         issueId: issueComments.issueId,
         myLastCommentAt: sql<Date | null>`
           MAX(CASE WHEN ${issueComments.authorUserId} = ${userId} AND ${directHumanCommentCondition()}
             THEN ${issueComments.createdAt} END)
-        `,
+        `.as("my_last_comment_at"),
         lastExternalCommentAt: sql<Date | null>`
           MAX(
             CASE
@@ -5453,7 +5450,7 @@ async function userCommentStatsForIssues(
               THEN ${issueComments.createdAt}
             END
           )
-        `,
+        `.as("last_external_comment_at"),
       })
       .from(issueComments)
       .where(
@@ -5462,50 +5459,29 @@ async function userCommentStatsForIssues(
           inArray(issueComments.issueId, issueIdChunk),
         ),
       )
-      .groupBy(issueComments.issueId);
-    const unreadRows = await dbOrTx.select({ id: issues.id }).from(issues).where(and(
-      eq(issues.companyId, companyId),
-      inArray(issues.id, issueIdChunk),
-      unreadForUserCondition(companyId, userId),
-    ));
-    const unreadIds = new Set(unreadRows.map((row: { id: string }) => row.id));
-    const commentsByIssueId = new Map<string, { myLastCommentAt: Date | null; lastExternalCommentAt: Date | null }>(
-      rows.map((row: { issueId: string; myLastCommentAt: Date | null; lastExternalCommentAt: Date | null }) => [row.issueId, row]),
-    );
-    for (const issueId of issueIdChunk) stats.push({
-      issueId,
-      myLastCommentAt: commentsByIssueId.get(issueId)?.myLastCommentAt ?? null,
-      lastExternalCommentAt: commentsByIssueId.get(issueId)?.lastExternalCommentAt ?? null,
-      isUnreadForMe: unreadIds.has(issueId),
+      .groupBy(issueComments.issueId)
+      .as("viewer_comments");
+    const unread = unreadForUserCondition(companyId, userId, {
+      lastCommentAt: sql`"viewer_comments"."my_last_comment_at"`,
+      lastReadAt: sql`${issueReadStates.lastReadAt}`,
+      lastExternalCommentAt: sql`"viewer_comments"."last_external_comment_at"`,
     });
-  }
-  return stats;
-}
-
-async function userReadStatsForIssues(
-  dbOrTx: any,
-  companyId: string,
-  userId: string,
-  issueIds: string[],
-): Promise<IssueReadStat[]> {
-  const stats: IssueReadStat[] = [];
-  for (const issueIdChunk of chunkList(
-    issueIds,
-    ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
-  )) {
     const rows = await dbOrTx
       .select({
-        issueId: issueReadStates.issueId,
+        issueId: issues.id,
+        myLastCommentAt: comments.myLastCommentAt,
+        lastExternalCommentAt: comments.lastExternalCommentAt,
         myLastReadAt: issueReadStates.lastReadAt,
+        isUnreadForMe: sql<boolean>`coalesce(${unread}, false)`,
       })
-      .from(issueReadStates)
-      .where(
-        and(
-          eq(issueReadStates.companyId, companyId),
-          eq(issueReadStates.userId, userId),
-          inArray(issueReadStates.issueId, issueIdChunk),
-        ),
-      );
+      .from(issues)
+      .leftJoin(comments, eq(comments.issueId, issues.id))
+      .leftJoin(issueReadStates, and(
+        eq(issueReadStates.companyId, companyId),
+        eq(issueReadStates.issueId, issues.id),
+        eq(issueReadStates.userId, userId),
+      ))
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIdChunk)));
     stats.push(...rows);
   }
   return stats;
@@ -6930,7 +6906,6 @@ async function listBlockedInboxIssues(
   const readExternalReviewWaits = createExternalReviewWaitReader(dbOrTx, companyId);
   const [
     statsRows,
-    readRows,
     lastActivityRows,
     blockedByMap,
     blockerAttentionByIssueId,
@@ -6939,10 +6914,7 @@ async function listBlockedInboxIssues(
     liveDescendantCountByIssueId,
   ] = await Promise.all([
     contextUserId
-      ? userCommentStatsForIssues(dbOrTx, companyId, contextUserId, issueIds)
-      : Promise.resolve([]),
-    contextUserId
-      ? userReadStatsForIssues(dbOrTx, companyId, contextUserId, issueIds)
+      ? userStatsForIssues(dbOrTx, companyId, contextUserId, issueIds)
       : Promise.resolve([]),
     lastActivityStatsForIssues(dbOrTx, companyId, issueIds),
     blockedByMapForIssues(dbOrTx, companyId, issueIds),
@@ -6979,9 +6951,6 @@ async function listBlockedInboxIssues(
     }
   }
   const statsByIssueId = new Map(statsRows.map((row) => [row.issueId, row]));
-  const readByIssueId = new Map(
-    readRows.map((row) => [row.issueId, row.myLastReadAt]),
-  );
   const lastActivityByIssueId = new Map(
     lastActivityRows.map((row) => [row.issueId, row]),
   );
@@ -7034,7 +7003,7 @@ async function listBlockedInboxIssues(
                 isUnreadForMe: statsByIssueId.get(row.id)?.isUnreadForMe ?? false,
                 myLastCommentAt:
                   statsByIssueId.get(row.id)?.myLastCommentAt ?? null,
-                myLastReadAt: readByIssueId.get(row.id) ?? null,
+                myLastReadAt: statsByIssueId.get(row.id)?.myLastReadAt ?? null,
                 lastExternalCommentAt:
                   statsByIssueId.get(row.id)?.lastExternalCommentAt ?? null,
               })
@@ -8882,27 +8851,24 @@ export function issueService(db: Db) {
           ISSUE_LIST_DESCRIPTION_MAX_CHARS,
         ),
       }));
-      const withLabels = await timePhase("labels", () => withIssueLabels(db, rows));
-      const runMap = filters?.listProjection === "index" ? new Map() : await timePhase("active_runs", () => activeRunMapForIssues(db, withLabels));
-      const withRuns = withActiveRuns(withLabels, runMap);
-      if (withRuns.length === 0) {
-        return withRuns;
-      }
+      if (rows.length === 0) return [];
 
-      const issueIds = withRuns.map((row) => row.id);
+      const issueIds = rows.map((row) => row.id);
       const [
+        withLabels,
+        runMap,
         statsRows,
-        readRows,
         lastActivityRows,
         archiveRows,
         blockedByMap,
         liveDescendantCountByIssueId,
       ] = await Promise.all([
+        timePhase("labels", () => withIssueLabels(db, rows)),
+        filters?.listProjection === "index"
+          ? Promise.resolve(new Map<string, IssueActiveRunRow>())
+          : timePhase("active_runs", () => activeRunMapForIssues(db, rows)),
         contextUserId
-          ? timePhase("user_stats", () => userCommentStatsForIssues(db, companyId, contextUserId, issueIds))
-          : Promise.resolve([]),
-        contextUserId
-          ? timePhase("read_stats", () => userReadStatsForIssues(db, companyId, contextUserId, issueIds))
+          ? timePhase("user_stats", () => userStatsForIssues(db, companyId, contextUserId, issueIds))
           : Promise.resolve([]),
         timePhase("last_activity", () => lastActivityStatsForIssues(db, companyId, issueIds)),
         contextUserId
@@ -8915,6 +8881,7 @@ export function issueService(db: Db) {
           ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, issueIds))
           : Promise.resolve(new Map<string, LiveDescendantCounts>()),
       ]);
+      const withRuns = withActiveRuns(withLabels, runMap);
       const statsByIssueId = new Map(
         statsRows.map((row) => [row.issueId, row]),
       );
@@ -8978,10 +8945,6 @@ export function issueService(db: Db) {
         });
       }
 
-      const readByIssueId = new Map(
-        readRows.map((row) => [row.issueId, row.myLastReadAt]),
-      );
-
       return withRuns.map((row) => {
         const activity = lastActivityByIssueId.get(row.id);
         const lastActivityAt =
@@ -9023,7 +8986,7 @@ export function issueService(db: Db) {
             isUnreadForMe: statsByIssueId.get(row.id)?.isUnreadForMe ?? false,
             myLastCommentAt:
               statsByIssueId.get(row.id)?.myLastCommentAt ?? null,
-            myLastReadAt: readByIssueId.get(row.id) ?? null,
+            myLastReadAt: statsByIssueId.get(row.id)?.myLastReadAt ?? null,
             lastExternalCommentAt:
               statsByIssueId.get(row.id)?.lastExternalCommentAt ?? null,
           }),

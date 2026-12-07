@@ -8607,10 +8607,15 @@ export function issueRoutes(
     companyId: string,
     listFilters: IssueFilters,
     view: string | undefined,
-    options: { reportPagination?: boolean; listOptions?: IssueListOptions } = {},
+    options: {
+      reportPagination?: boolean;
+      listOptions?: IssueListOptions;
+      timing?: ReturnType<typeof createIssueReadTiming>;
+    } = {},
   ): Promise<IssueListPreparedResponse> {
+    const time = options.timing?.time ?? (<T>(_phase: string, read: () => Promise<T>) => read());
     const compactView = view === "compact" || view === "index" || view === "rows";
-    const canReadCompanyScope = await actorCanReadCompanyScope(req, companyId);
+    const canReadCompanyScope = await time("list_scope", () => actorCanReadCompanyScope(req, companyId));
     // Pagination describes the raw query page. An actor whose rows are filtered
     // after the query (for example a low-trust agent) gets no pagination: the
     // raw page's cursor and has-more state would reveal tasks it cannot read.
@@ -8637,59 +8642,27 @@ export function issueRoutes(
       nextOffset: hasMore && !listFilters.afterId ? (listFilters.offset ?? 0) + pageLimit : null,
       nextAfterId: hasMore && cursorOrder ? rawResult[rawResult.length - 1]?.id ?? null : null,
     };
-    const visibleRows = canReadCompanyScope
-      ? rawResult
-      : await filterIssuesForActor(req, rawResult);
-    const result = await redactIssueRelationEdgesOnRows(req, companyId, visibleRows);
+    const result = await time("list_visibility", async () => {
+      const visibleRows = canReadCompanyScope ? rawResult : await filterIssuesForActor(req, rawResult);
+      return redactIssueRelationEdgesOnRows(req, companyId, visibleRows);
+    });
     if (view === "index") {
       const body = result.map((issue) => ({ ...toCompactIssue(issue), listProjection: "index" as const }));
       return { kind: "compact", body, etag: compactIssueListEtag(body), cacheControl: "private, must-revalidate", pagination };
     }
     const issueIds = result.map((issue) => issue.id);
-    const interruptions = await taskInterruptionPresentations(db, companyId, result);
-    if (compactView) {
-      const [handoffStates, recoveryActionByIssue] = await Promise.all([
-        listSuccessfulRunHandoffStates(db, companyId, issueIds),
-        recoveryActionsSvc.listActiveForIssues(companyId, issueIds),
-      ]);
-      const actor = getActorInfo(req);
-      await Promise.all(
-        result.map(async (issue) => {
-          const activeRecoveryAction =
-            recoveryActionByIssue.get(issue.id) ?? null;
-          if (!activeRecoveryAction) return;
-          const revalidated = await revalidateActiveSourceRecoveryForRead({
-            issue,
-            trigger: "read_projection",
-            actor,
-            activeRecoveryAction,
-          });
-          if (revalidated) recoveryActionByIssue.set(issue.id, revalidated);
-          else recoveryActionByIssue.delete(issue.id);
-        }),
-      );
-      const compactResult = result.map((issue) =>
-        ({ ...toCompactIssue({
-          ...issue,
-          activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
-          interruption: interruptions.get(issue.id) ?? null,
-          successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
-      );
-      return {
-        kind: "compact",
-        body: compactResult,
-        etag: compactIssueListEtag(compactResult),
-        cacheControl: "private, must-revalidate",
-        pagination,
-      };
-    }
-    const [handoffStates, recoveryActionByIssue] = await Promise.all([
-      listSuccessfulRunHandoffStates(db, companyId, issueIds),
-      recoveryActionsSvc.listActiveForIssues(companyId, issueIds),
-    ]);
+    const reads = [
+      time("list_interruption", () => taskInterruptionPresentations(db, companyId, result)),
+      time("list_handoff", () => listSuccessfulRunHandoffStates(db, companyId, issueIds)),
+      time("list_recovery", () => recoveryActionsSvc.listActiveForIssues(companyId, issueIds)),
+    ] as const;
+    const [interruptions, handoffStates, recoveryActionByIssue] = await Promise.all(reads).catch(async (error) => {
+      // Keep the list admission slot until all reads stop, even on a partial failure.
+      await Promise.allSettled(reads);
+      throw error;
+    });
     const actor = getActorInfo(req);
-    await Promise.all(
+    await time("list_revalidate_recovery", () => Promise.all(
       result.map(async (issue) => {
         const activeRecoveryAction =
           recoveryActionByIssue.get(issue.id) ?? null;
@@ -8703,17 +8676,19 @@ export function issueRoutes(
         if (revalidated) recoveryActionByIssue.set(issue.id, revalidated);
         else recoveryActionByIssue.delete(issue.id);
       }),
-    );
-    return {
-      kind: "full",
-      body: result.map((issue) => ({
-        ...issue,
-        successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
-        interruption: interruptions.get(issue.id) ?? null,
-      })),
-      pagination,
-    };
+    ));
+    const rows = result.map((issue) => ({
+      ...issue,
+      successfulRunHandoff: handoffStates.get(issue.id) ?? null,
+      activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
+      interruption: interruptions.get(issue.id) ?? null,
+    }));
+    if (!compactView) return { kind: "full", body: rows, pagination };
+    const body = rows.map((issue) => ({
+      ...toCompactIssue(issue),
+      ...(view === "rows" ? { listProjection: "rows" as const } : {}),
+    }));
+    return { kind: "compact", body, etag: compactIssueListEtag(body), cacheControl: "private, must-revalidate", pagination };
   }
 
   router.get("/companies/:companyId/inbox/mine", async (req, res) => {
@@ -8786,6 +8761,7 @@ export function issueRoutes(
 
   router.get("/companies/:companyId/issues", async (req, res) => {
     const startedAt = Date.now();
+    const timing = createIssueReadTiming();
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     if (isTaskBridgeKeyActor(req)) {
@@ -9091,10 +9067,15 @@ export function issueRoutes(
       allowTtlCache: view === "compact",
       diagnostics: opts.issueListDiagnostics,
       compute: async () => {
-        return prepareIssueListForActor(req, companyId, listFilters, view, { reportPagination: true });
+        return prepareIssueListForActor(req, companyId, listFilters, view, {
+          reportPagination: true,
+          timing,
+          listOptions: { timePhase: (phase, read) => timing.time(`list_${phase}`, read) },
+        });
       },
     });
 
+    res.setHeader("Server-Timing", timing.header());
     res.setHeader("X-Paperclip-Request-Cache", coordinated.cacheStatus);
     if (!coordinated.response) {
       const body = {
@@ -9899,15 +9880,16 @@ export function issueRoutes(
     const relationsWithRecoveryActions = withRecoveryActionsOnRelationSummaries(
       relations, recoveryActionsByRelationIssue,
     );
-    const [visibleRelations, visibleReferenceSummary, visibleProject, mentionedProjectVisibility] = await Promise.all([
+    // Recovery revalidation may change the blocker; both projections read the updated state.
+    const [visibleRelations, visibleReferenceSummary, visibleProject, mentionedProjectVisibility, executionBlocker, interruption] = await Promise.all([
       redactIssueRelationEdges(req, issue.companyId, relationsWithRecoveryActions),
       redactIssueReferenceEdges(req, issue.companyId, referenceSummary),
       visibleIssueProject(req, project),
       Promise.all(mentionedProjects.map((mentionedProject) => canActorReadProject(req, mentionedProject))),
+      timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id)),
+      timing.time("interruption", () => taskInterruptionPresentation(db, issue)),
     ]);
     const visibleMentionedProjects = mentionedProjects.filter((_, index) => mentionedProjectVisibility[index]);
-    // Recovery revalidation may change the blocker; read it afterwards.
-    const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
     await recordAgentChildTaskRead(db, req, issue);
     res.setHeader("Server-Timing", timing.header());
     res.json({
@@ -9919,7 +9901,7 @@ export function issueRoutes(
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
       executionBlocker,
-      interruption: await taskInterruptionPresentation(db, issue),
+      interruption,
       scheduledRetry,
       activeRecoveryAction: revalidatedActiveRecoveryAction,
       // Always present, so a cleared stall replaces the cached list.

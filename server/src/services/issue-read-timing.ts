@@ -1,12 +1,15 @@
 import { SpanStatusCode, trace } from "@opentelemetry/api";
+import type { IssueListPhase } from "./issues.js";
 
 // Closed, content-free dimensions. OTel remains a no-op without an operator
 // endpoint; Server-Timing also makes the same phases inspectable in DevTools.
 type IssueReadPhase = "lookup" | "authorization" | "project_goal" | "ancestors"
   | "mentions" | "documents" | "relations" | "blockers" | "review"
   | "references" | "handoff" | "retry" | "recovery" | "cases" | "inbox"
-  | "channel" | "workspace" | "work_products" | "created_from" | "execution_blocker"
-  | "relation_recovery" | "revalidate_recovery" | "mentioned_projects" | "stalled_dependencies";
+  | "channel" | "workspace" | "work_products" | "created_from" | "execution_blocker" | "interruption"
+  | "relation_recovery" | "revalidate_recovery" | "mentioned_projects" | "stalled_dependencies"
+  | `list_${IssueListPhase}` | "list_scope" | "list_visibility" | "list_interruption"
+  | "list_handoff" | "list_recovery" | "list_revalidate_recovery";
 
 export function createIssueReadTiming() {
   const start = performance.now();
