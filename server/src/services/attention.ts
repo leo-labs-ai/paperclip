@@ -1595,53 +1595,40 @@ export async function resolveIssueAudienceContextMap(
   const starts = [...new Set(startIssueIds.filter((value): value is string => Boolean(value)))];
   if (starts.length === 0) return new Map();
 
-  type ChainNode = { parentId: string | null; instigatorSelf: string | null };
-  const chain = new Map<string, ChainNode>();
-  const starterContext = new Map<string, {
-    conversationUserId: string | null;
-    assigneeUserId: string | null;
-    issueStatus: string;
-    projectId: string | null;
-  }>();
-
-  let frontier = starts;
-  for (let depth = 0; depth <= MAX_INSTIGATOR_CHAIN_DEPTH && frontier.length > 0; depth += 1) {
-    const need = [...new Set(frontier)].filter((id) => !chain.has(id));
-    if (need.length === 0) break;
-    const rows = await db
-      .select({
-        id: issues.id,
-        parentId: issues.parentId,
-        status: issues.status,
-        conversationUserId: issues.conversationUserId,
-        assigneeUserId: issues.assigneeUserId,
-        createdByUserId: issues.createdByUserId,
-        projectId: issues.projectId,
-        humanCreated: humanCreatedIssueCondition(),
-      })
-      .from(issues)
-      .where(and(eq(issues.companyId, companyId), inArray(issues.id, need)));
-    for (const row of rows) {
-      chain.set(row.id, {
-        parentId: row.parentId,
-        instigatorSelf: row.humanCreated ? row.createdByUserId : null,
-      });
-      if (depth === 0) {
-        starterContext.set(row.id, {
-          conversationUserId: row.conversationUserId,
-          assigneeUserId: row.assigneeUserId,
-          issueStatus: row.status,
-          projectId: row.projectId,
-        });
-      }
-    }
-    frontier = rows.map((row) => row.parentId).filter((id): id is string => Boolean(id));
-  }
+  // Walk all starting tasks together. UNION folds converging parents at each
+  // depth; the depth limit also bounds work on cyclic parent data.
+  const ancestorIds = sql`
+    with recursive audience_chain(id, parent_id, depth) as (
+      select ${issues.id}, ${issues.parentId}, 0
+      from ${issues}
+      where ${issues.companyId} = ${companyId} and ${inArray(issues.id, starts)}
+      union
+      select ${issues.id}, ${issues.parentId}, audience_chain.depth + 1
+      from ${issues}
+      inner join audience_chain on ${issues.id} = audience_chain.parent_id
+      where ${issues.companyId} = ${companyId} and audience_chain.depth < ${MAX_INSTIGATOR_CHAIN_DEPTH}
+    )
+    select id from audience_chain
+  `;
+  const rows = await db
+    .select({
+      id: issues.id,
+      parentId: issues.parentId,
+      status: issues.status,
+      conversationUserId: issues.conversationUserId,
+      assigneeUserId: issues.assigneeUserId,
+      createdByUserId: issues.createdByUserId,
+      projectId: issues.projectId,
+      humanCreated: humanCreatedIssueCondition(),
+    })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), sql`${issues.id} in (${ancestorIds})`));
+  const issueById = new Map(rows.map((row) => [row.id, row]));
 
   // Task 1d: the decision owner of each start issue's own project, kept only
   // while that person is an active member (one query for all projects).
-  const projectIds = [...new Set([...starterContext.values()]
-    .map((context) => context.projectId)
+  const projectIds = [...new Set(starts
+    .map((id) => issueById.get(id)?.projectId)
     .filter((id): id is string => Boolean(id)))];
   const projectOwnerRows = projectIds.length > 0
     ? await db
@@ -1664,20 +1651,20 @@ export async function resolveIssueAudienceContextMap(
     let cursor: string | null = start;
     let instigatorUserId: string | null = null;
     for (let steps = 0; cursor && steps <= MAX_INSTIGATOR_CHAIN_DEPTH; steps += 1) {
-      const node = chain.get(cursor);
+      const node = issueById.get(cursor);
       if (!node) break;
-      if (node.instigatorSelf) {
-        instigatorUserId = node.instigatorSelf;
+      if (node.humanCreated && node.createdByUserId) {
+        instigatorUserId = node.createdByUserId;
         break;
       }
       cursor = node.parentId;
     }
-    const context = starterContext.get(start);
+    const context = issueById.get(start);
     result.set(start, {
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
-      issueStatus: context?.issueStatus ?? null,
+      issueStatus: context?.status ?? null,
       projectOwnerUserId: context?.projectId ? projectOwnerById.get(context.projectId) ?? null : null,
     });
   }
@@ -2167,11 +2154,89 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         });
       }
 
-      // Read only the blocked root columns needed for blocker attention instead
-      // of hydrating full issueService.list() payloads (labels, descriptions,
-      // active runs, lastActivity, reviewAttention) that are discarded here.
-      const blockedIssues = await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked", readCondition });
-      const countedBlockerAttention = await issueService(db).listBlockerAttention(companyId, blockedIssues);
+      const tasks = issueService(db);
+      async function readBlockers() {
+        // Read only the blocked root columns needed for blocker attention instead
+        // of hydrating full issueService.list() payloads (labels, descriptions,
+        // active runs, lastActivity, reviewAttention) that are discarded here.
+        const blockedIssues = await tasks.listBlockerAttentionRoots(companyId, { status: "blocked", readCondition });
+        const countedBlockerAttention = await tasks.listBlockerAttention(companyId, blockedIssues);
+        return { blockedIssues, countedBlockerAttention };
+      }
+
+      async function readReviews() {
+        const reviewRows = await db
+          .select({
+            id: issues.id,
+            companyId: issues.companyId,
+            identifier: issues.identifier,
+            title: issues.title,
+            status: issues.status,
+            priority: issues.priority,
+            assigneeAgentId: issues.assigneeAgentId,
+            assigneeUserId: issues.assigneeUserId,
+            executionState: issues.executionState,
+            createdAt: issues.createdAt,
+            updatedAt: issues.updatedAt,
+          })
+          .from(issues)
+          .where(and(
+            eq(issues.companyId, companyId),
+            eq(issues.status, "in_review"),
+            executionIssueCondition(),
+            readCondition,
+            // A count does not read each review again as a card (below), so this
+            // read applies the card's task condition itself.
+            summaryOnly ? attentionIssueCondition() : undefined,
+          ))
+          .orderBy(desc(issues.updatedAt), desc(issues.id));
+        const reviewIssueIds = reviewRows.map((row) => row.id);
+        const pendingReviewApprovalRows = reviewIssueIds.length === 0
+          ? []
+          : await db
+            .select({ issueId: issueApprovals.issueId, approvalId: approvals.id })
+            .from(issueApprovals)
+            .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+            .where(and(
+              eq(issueApprovals.companyId, companyId),
+              eq(approvals.companyId, companyId),
+              inArray(issueApprovals.issueId, reviewIssueIds),
+              eq(approvals.status, "pending"),
+            ))
+            .orderBy(asc(approvals.createdAt), asc(approvals.id));
+        const [reviewAttentionByIssueId, reviewIssueMap, reviewImageMap] = await Promise.all([
+          tasks.listReviewAttention(companyId, reviewRows),
+          summaryOnly
+            ? Promise.resolve(new Map<string, IssueSummaryRow | IssueSubjectRow>(reviewRows.map((row) => [row.id, row])))
+            : issueSummaryMap(db, companyId, reviewIssueIds, readCondition),
+          loadImages(db, companyId, reviewIssueIds, readCondition),
+        ]);
+        return { reviewRows, pendingReviewApprovalRows, reviewAttentionByIssueId, reviewIssueMap, reviewImageMap };
+      }
+
+      async function readFailedRuns() {
+        const failedRows = await listAttentionExhaustedRuns(db, companyId);
+        const failedIssueIds = failedRows.map((row) => readRunIssueId(row.contextSnapshot));
+        const [failedIssueMap, failedImageMap, failedRunsWithNewerRun] = await Promise.all([
+          loadIssues(failedIssueIds),
+          loadImages(db, companyId, failedIssueIds, readCondition),
+          listFailedRunsWithNewerRun(db, companyId, failedRows.map((row, index) => ({
+            id: row.id,
+            agentId: row.agentId,
+            issueId: failedIssueIds[index],
+            createdAt: row.createdAt,
+          }))),
+        ]);
+        return { failedRows, failedIssueMap, failedImageMap, failedRunsWithNewerRun };
+      }
+
+      // Collect cards in source order after the independent reads finish.
+      const [
+        { blockedIssues, countedBlockerAttention },
+        { reviewRows, pendingReviewApprovalRows, reviewAttentionByIssueId, reviewIssueMap, reviewImageMap },
+        { failedRows, failedIssueMap, failedImageMap, failedRunsWithNewerRun },
+      ] = await Promise.all([readBlockers(), readReviews(), readFailedRuns()]);
+
       type BlockedAttentionIssue = IssueSubjectRow & {
         blockerAttention?: {
           state?: string;
@@ -2317,58 +2382,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }, { key: `blocked:${terminalIssueId}`, anchor: true });
       }
 
-      const reviewRows = await db
-        .select({
-          id: issues.id,
-          companyId: issues.companyId,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          priority: issues.priority,
-          assigneeAgentId: issues.assigneeAgentId,
-          assigneeUserId: issues.assigneeUserId,
-          executionState: issues.executionState,
-          createdAt: issues.createdAt,
-          updatedAt: issues.updatedAt,
-        })
-        .from(issues)
-        .where(and(
-          eq(issues.companyId, companyId),
-          eq(issues.status, "in_review"),
-          executionIssueCondition(),
-          readCondition,
-          // A count does not read each review again as a card (below), so this
-          // read applies the card's task condition itself.
-          summaryOnly ? attentionIssueCondition() : undefined,
-        ))
-        .orderBy(desc(issues.updatedAt), desc(issues.id));
-      const reviewIssueIds = reviewRows.map((row) => row.id);
-      const pendingReviewApprovalRows = reviewIssueIds.length === 0
-        ? []
-        : await db
-          .select({ issueId: issueApprovals.issueId, approvalId: approvals.id })
-          .from(issueApprovals)
-          .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-          .where(and(
-            eq(issueApprovals.companyId, companyId),
-            eq(approvals.companyId, companyId),
-            inArray(issueApprovals.issueId, reviewIssueIds),
-            eq(approvals.status, "pending"),
-          ))
-          .orderBy(asc(approvals.createdAt), asc(approvals.id));
       // The oldest pending approval per task, so the review joins the same
       // approval card on every read (Rule 11).
       const pendingApprovalByIssueId = new Map<string, string>();
       for (const row of pendingReviewApprovalRows) {
         if (!pendingApprovalByIssueId.has(row.issueId)) pendingApprovalByIssueId.set(row.issueId, row.approvalId);
       }
-      const [reviewAttentionByIssueId, reviewIssueMap, reviewImageMap] = await Promise.all([
-        issueService(db).listReviewAttention(companyId, reviewRows),
-        summaryOnly
-          ? Promise.resolve(new Map<string, IssueSummaryRow | IssueSubjectRow>(reviewRows.map((row) => [row.id, row])))
-          : issueSummaryMap(db, companyId, reviewIssueIds, readCondition),
-        loadImages(db, companyId, reviewIssueIds, readCondition),
-      ]);
 
       for (const review of reviewRows) {
         const state = parseIssueExecutionState(review.executionState);
@@ -2443,18 +2462,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           : null);
       }
 
-      const failedRows = await listAttentionExhaustedRuns(db, companyId);
-      const failedIssueIds = failedRows.map((row) => readRunIssueId(row.contextSnapshot));
-      const [failedIssueMap, failedImageMap, failedRunsWithNewerRun] = await Promise.all([
-        loadIssues(failedIssueIds),
-        loadImages(db, companyId, failedIssueIds, readCondition),
-        listFailedRunsWithNewerRun(db, companyId, failedRows.map((row, index) => ({
-          id: row.id,
-          agentId: row.agentId,
-          issueId: failedIssueIds[index],
-          createdAt: row.createdAt,
-        }))),
-      ]);
       for (const run of failedRows) {
         const issueId = readRunIssueId(run.contextSnapshot);
         if (failedRunsWithNewerRun.has(run.id)) continue;
