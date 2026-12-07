@@ -28,9 +28,18 @@ if (process.env.PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN) {
 
 let outgoingHttpRequests = 0;
 const sockets: Array<{ socket: Socket; database: boolean }> = [];
+const connectingSockets = new Set<Socket>();
+const databasePort = Number(new URL(process.env.DATABASE_URL!).port);
 channel("net.client.socket").subscribe(message => {
   const socket = (message as { socket: Socket }).socket;
-  socket.once("connect", () => sockets.push({ socket, database: socket.remotePort === Number(new URL(process.env.DATABASE_URL!).port) }));
+  if (fakeClock) {
+    connectingSockets.add(socket);
+    socket.once("close", () => connectingSockets.delete(socket));
+  }
+  socket.once("connect", () => {
+    connectingSockets.delete(socket);
+    sockets.push({ socket, database: socket.remotePort === databasePort });
+  });
 });
 function network() {
   return { nonDatabaseConnections: sockets.filter(entry => !entry.database).length,
@@ -76,13 +85,20 @@ try {
   }
   try { announcement?.assertIntercepted(); } catch (error) { await shutdownServer(); throw error; }
   process.send?.({ kind: "ready", port: server.listenPort });
-  process.on("message", async (message: { id: number; command: string; ms?: number; issueUpdate?: { id: string; status: "done" }; orphanLease?: { companyId: string }; publication?: { companyId: string; scopeDigest: string; backupRoot: string; pendingRoot: string }; github?: { companyId?: string; connectionId?: string; grantId?: string } }) => {
+  process.on("message", async (message: { id: number; command: string; ms?: number; readyDatabasePorts?: number[]; issueUpdate?: { id: string; status: "done" }; orphanLease?: { companyId: string }; publication?: { companyId: string; scopeDigest: string; backupRoot: string; pendingRoot: string }; github?: { companyId?: string; connectionId?: string; grantId?: string } }) => {
     try {
       if (message.command === "snapshot" || message.command === "advance" || message.command === "drain" || message.command === "resume" || message.command === "freeze" || message.command === "realtime") {
         if (message.command === "freeze" && bootClock) { clearRealInterval(bootClock); bootClock = realInterval(() => mock.timers.tick(0), 10); }
         if (message.command === "realtime" && fakeClock) runClock();
         if (message.command === "advance") {
           if (!fakeClock || typeof message.ms !== "number" || !Number.isFinite(message.ms) || message.ms < 0 || message.ms > 30_000) throw new Error("Invalid maintenance clock advance");
+          // A dial can start before the parent proxy sees the socket. Confirm
+          // startup on both sides before jumping past the driver's deadlines.
+          const readyPorts = new Set(message.readyDatabasePorts);
+          if (connectingSockets.size || sockets.some(({ socket, database }) => database && !socket.destroyed && !readyPorts.has(socket.localPort!))) {
+            process.send?.({ id: message.id, kind: "advanceBlocked" });
+            return;
+          }
           mock.timers.tick(message.ms);
         }
         if (message.command === "drain") startTaskDrain({ purpose: "idle" });
