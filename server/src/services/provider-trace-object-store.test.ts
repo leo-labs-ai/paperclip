@@ -103,6 +103,8 @@ describe("encrypted object provider trace reads under load", () => {
     const etag = (b: Buffer) => createHash("sha256").update(b).digest("hex");
     const provider: StorageProvider = {
       id: "s3",
+      backendId: "s3:test:paperclip:",
+      shared: true,
       async putObject() {
         throw Error("unconditional");
       },

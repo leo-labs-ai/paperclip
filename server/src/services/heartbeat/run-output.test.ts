@@ -26,6 +26,8 @@ function createMemoryProvider() {
   const calls = { head: 0, get: 0 };
   const provider: StorageProvider = {
     id: "s3",
+    backendId: "s3:test:paperclip:",
+    shared: true,
     async putObject(input) {
       const chunks: Buffer[] = [];
       for await (const chunk of Readable.from(input.body)) chunks.push(Buffer.from(chunk));
