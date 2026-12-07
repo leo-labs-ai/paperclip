@@ -4193,15 +4193,15 @@ async function readIssueBlockerAttentionBatch(
   const nodeIds = [...evidenceNodes.keys()];
   const activeIssueIds = new Set<string>();
   const agentIds = new Set<string>();
-  const issueIdByExecutionRunId = new Map<string, string>();
+  const executionRunIds = new Set<string>();
   for (const node of evidenceNodes.values()) {
     if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
-    if (node.executionRunId)
-      issueIdByExecutionRunId.set(node.executionRunId, node.id);
+    if (node.executionRunId) executionRunIds.add(node.executionRunId);
   }
 
+  const activeRunIds = new Set<string>();
   for (const chunk of chunkList(
-    [...issueIdByExecutionRunId.keys()],
+    [...executionRunIds],
     ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
   )) {
     const runRows: Array<{ id: string }> = await dbOrTx
@@ -4217,10 +4217,10 @@ async function readIssueBlockerAttentionBatch(
         ),
       );
 
-    for (const row of runRows) {
-      const issueId = issueIdByExecutionRunId.get(row.id);
-      if (issueId) activeIssueIds.add(issueId);
-    }
+    for (const row of runRows) activeRunIds.add(row.id);
+  }
+  for (const node of evidenceNodes.values()) {
+    if (node.executionRunId && activeRunIds.has(node.executionRunId)) activeIssueIds.add(node.id);
   }
 
   for (const chunk of chunkList(nodeIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
@@ -6424,6 +6424,7 @@ async function listIssueBlockedInboxAttentionMap(
     ),
   );
 
+  const fallbackRoots: BlockedInboxIssueRow[] = [];
   for (const row of issueRows) {
     if (
       row.companyId !== companyId ||
@@ -6670,17 +6671,18 @@ async function listIssueBlockedInboxAttentionMap(
       continue;
     }
 
-    const blockerAttention = await listIssueBlockerAttentionMap(
-      dbOrTx,
-      companyId,
-      [row],
-    );
-    const blockerState = blockerAttention.get(row.id);
-    if (
-      row.status === "blocked" &&
-      (blockerState?.state === "needs_attention" ||
-        blockerState?.state === "stalled")
-    ) {
+    if (row.status === "blocked") fallbackRoots.push(row);
+  }
+
+  for (const roots of chunkList(fallbackRoots, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    const batch = await readIssueBlockerAttentionBatch(dbOrTx, companyId, roots);
+    for (const row of roots) {
+      // If roots used up the shared graph budget, give this root its original
+      // single-root budget before deciding whether it needs attention.
+      const blockerState = batch.deferredRootIds.has(row.id)
+        ? (await listIssueBlockerAttentionMap(dbOrTx, companyId, [row])).get(row.id)
+        : batch.attention.get(row.id);
+      if (blockerState?.state !== "needs_attention" && blockerState?.state !== "stalled") continue;
       result.set(
         row.id,
         attentionBase({
@@ -6694,7 +6696,7 @@ async function listIssueBlockedInboxAttentionMap(
             detail:
               "Inspect the stalled blocker or review leaf and make the next owner/action explicit.",
           },
-          sourceIssue: source,
+          sourceIssue: issueRef(row),
           sampleIssueIdentifier:
             blockerState.sampleStalledBlockerIdentifier ??
             blockerState.sampleBlockerIdentifier,

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -19,8 +19,9 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import type { Issue } from "@paperclipai/shared";
-import { issueService } from "../services/issues.js";
+import { BLOCKER_ATTENTION_MAX_NODES, issueService } from "../services/issues.js";
 import { buildIssueGraphLivenessIncidentKey } from "../services/recovery/origins.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -781,6 +782,66 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       attentionBlockerCount: 1,
       sampleBlockerIdentifier: "PBY-2",
     });
+  });
+
+  it("classifies blocked inbox fallback roots with shared graph reads in list and count", async () => {
+    const { companyId, agentId } = await createCompany("BIB");
+    const rootIds = await Promise.all(Array.from({ length: 24 }, (_, index) => insertIssue({
+      companyId,
+      identifier: `BIB-${index + 1}`,
+      title: `Blocked root ${index + 1}`,
+      status: "blocked",
+    })));
+    const runningRootIds = await Promise.all([25, 26].map(index => insertIssue({
+      companyId,
+      identifier: `BIB-${index}`,
+      title: `Covered root ${index}`,
+      status: "blocked",
+    })));
+    const sharedRunId = await activeRun({ companyId, agentId, issueId: runningRootIds[0]! });
+    await db.update(issues).set({ executionRunId: sharedRunId }).where(eq(issues.id, runningRootIds[1]!));
+    const databaseUrl = externalUrl ?? tempDb!.connectionString;
+    const meteredDb = createDb(databaseUrl, { maxConnections: 6 });
+    const meter = meterDatabaseStatements(meteredDb, databaseUrl);
+    const meteredSvc: IssueServiceWithListProjection = issueService(meteredDb);
+    const filters = { attention: "blocked" as const };
+    try {
+      meter.startLog();
+      const rows = await meteredSvc.list(companyId, filters);
+      const listBlockerQueries = meter.stopLog().filter(({ sql }) => sql.includes('"explicit_blocker"'));
+      expect(rows.map(({ id }) => id).sort()).toEqual([...rootIds].sort());
+      expect(rows.map(row => row.blockedInboxAttention?.reason)).toEqual(rootIds.map(() => "blocked_chain_stalled"));
+
+      meter.startLog();
+      const count = await meteredSvc.count(companyId, filters);
+      const countBlockerQueries = meter.stopLog().filter(({ sql }) => sql.includes('"explicit_blocker"'));
+      expect(count).toBe(rootIds.length);
+      expect({ list: listBlockerQueries.length, count: countBlockerQueries.length }).toEqual({ list: 2, count: 1 });
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("keeps covered roots out of blocked inbox attention when the shared graph budget runs out", async () => {
+    const { companyId } = await createCompany("BIG");
+    const [wideRoot, narrowRoot] = await db.insert(issues).values([
+      { companyId, title: "Wide blocked root", status: "blocked" },
+      { companyId, title: "Narrow blocked root", status: "blocked" },
+    ]).returning();
+    await db.execute(sql`insert into issues (company_id, parent_id, title, status, assignee_user_id)
+      select ${companyId}::uuid, ${wideRoot!.id}::uuid, 'Owned blocker ' || n, 'todo', 'board-user'
+      from generate_series(1, ${BLOCKER_ATTENTION_MAX_NODES - 2}) n`);
+    await db.insert(issues).values({
+      companyId,
+      parentId: narrowRoot!.id,
+      title: "Owned blocker",
+      status: "todo",
+      assigneeUserId: "board-user",
+    });
+
+    expect(await svc.count(companyId, { attention: "blocked" })).toBe(0);
+    expect(await svc.list(companyId, { attention: "blocked" })).toEqual([]);
   });
 
   it("returns blocked inbox attention for an unassigned blocker leaf and supports count/search", async () => {
