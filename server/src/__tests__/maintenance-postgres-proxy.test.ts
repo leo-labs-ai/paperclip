@@ -94,12 +94,15 @@ describeDatabase("maintenance observer against PostgreSQL", () => {
       expect(proxy.queries.length).toBe(before);
       expect(proxy.transport).toEqual(transport);
       expect(proxy.starting).toBe(0);
+      const readyPorts = proxy.readyClientPorts;
+      expect(readyPorts).toHaveLength(1);
       const address = new URL(proxy.url);
       for (const cancel of [false, true]) {
         const socket = createConnection({ host: address.hostname, port: Number(address.port) });
         try {
           await once(socket, "connect");
           await expect.poll(() => proxy.starting).toBe(1);
+          expect(proxy.readyClientPorts).toEqual(readyPorts);
           const closed = once(socket, "close");
           if (cancel) {
             const request = Buffer.alloc(16);

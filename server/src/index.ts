@@ -221,6 +221,7 @@ import {
   resolveRunLogArchiverConfig,
 } from "./services/run-log-archiver.js";
 import { createHeartbeatResultRetentionFromRuntime } from "./services/heartbeat-result-retention.js";
+import { registerRetentionSweepWork } from "./services/retention-sweep-work.js";
 import { publishDatabaseBackup } from "./services/database-backup-object-store.js";
 import { abortInFlightMultipartUploads } from "./storage/s3-multipart.js";
 import { printStartupBanner } from "./startup-banner.js";
@@ -2204,8 +2205,6 @@ async function startServerWithDatabaseTeardown(
   // unavailable (auto + non-s3 provider, or forced `s3` mode with no bucket),
   // logs a single line and never schedules, so hot files simply age out via the
   // infra janitor backstop.
-  let runLogArchiveTimer: ReturnType<typeof setInterval> | null = null;
-  let runLogArchiveBootTimer: ReturnType<typeof setTimeout> | null = null;
   {
     const archiveConfig = resolveRunLogArchiverConfig(config);
     const archivingActive = archiveConfig.mode !== "off" && archiveConfig.storageEnabled;
@@ -2229,18 +2228,11 @@ async function startServerWithDatabaseTeardown(
         },
         "run-log cold-archive sweeper enabled",
       );
-      // Kick a first sweep shortly after boot, then on the sweep interval.
-      runLogArchiveBootTimer = setTimeout(() => {
-        void archiver.runSweep().catch((err) => {
-          logger.error({ err }, "run-log archive boot sweep failed");
-        });
-      }, 30_000);
-      runLogArchiveBootTimer.unref?.();
-      runLogArchiveTimer = setInterval(() => {
-        void archiver.runSweep().catch((err) => {
-          logger.error({ err }, "run-log archive sweep failed");
-        });
-      }, config.runLogSweepIntervalMs);
+      registerRetentionSweepWork(deliveryWork, DELIVERY_QUEUES.runLogArchive, {
+        bootDelayMs: 30_000,
+        intervalMs: config.runLogSweepIntervalMs,
+        runSweep: archiver.runSweep,
+      });
     }
   }
 
@@ -2248,10 +2240,8 @@ async function startServerWithDatabaseTeardown(
   // stops is unbounded. It is still an irreversible rewrite of stored rows, so
   // it gets an explicit off switch the way the archiver does — an operator who
   // wants those output tails kept must be able to stop the sweeper without
-  // editing code. Boot sweep is staggered 60s behind the archiver's 30s so two
-  // detoast-heavy sweeps don't collide on a cold start.
-  let runResultRetentionTimer: ReturnType<typeof setInterval> | null = null;
-  let runResultRetentionBootTimer: ReturnType<typeof setTimeout> | null = null;
+  // editing code. The 60s boot deadline is staggered after the archiver's 30s
+  // deadline so two detoast-heavy sweeps don't collide on a cold start.
   if (!config.runResultRetentionEnabled) {
     logger.info({}, "heartbeat result retention sweeper disabled");
   } else {
@@ -2265,17 +2255,11 @@ async function startServerWithDatabaseTeardown(
       },
       "heartbeat result retention sweeper enabled",
     );
-    runResultRetentionBootTimer = setTimeout(() => {
-      void retention.runSweep().catch((err) => {
-        logger.error({ err }, "heartbeat result retention boot sweep failed");
-      });
-    }, 60_000);
-    runResultRetentionBootTimer.unref?.();
-    runResultRetentionTimer = setInterval(() => {
-      void retention.runSweep().catch((err) => {
-        logger.error({ err }, "heartbeat result retention sweep failed");
-      });
-    }, config.runResultRetentionIntervalMs);
+    registerRetentionSweepWork(deliveryWork, DELIVERY_QUEUES.heartbeatResultRetention, {
+      bootDelayMs: 60_000,
+      intervalMs: config.runResultRetentionIntervalMs,
+      runSweep: retention.runSweep,
+    });
   }
 
   // Wait for external adapters to finish loading before accepting requests.
@@ -2372,22 +2356,6 @@ async function startServerWithDatabaseTeardown(
     signal: "SIGINT" | "SIGTERM",
     exitProcess: boolean,
   ) => {
-    if (runLogArchiveBootTimer) {
-      clearTimeout(runLogArchiveBootTimer);
-      runLogArchiveBootTimer = null;
-    }
-    if (runLogArchiveTimer) {
-      clearInterval(runLogArchiveTimer);
-      runLogArchiveTimer = null;
-    }
-    if (runResultRetentionBootTimer) {
-      clearTimeout(runResultRetentionBootTimer);
-      runResultRetentionBootTimer = null;
-    }
-    if (runResultRetentionTimer) {
-      clearInterval(runResultRetentionTimer);
-      runResultRetentionTimer = null;
-    }
     const shutdownStartedAt = Date.now();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
     eventLoopStallMonitor.stop();

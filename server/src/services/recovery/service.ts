@@ -4293,11 +4293,14 @@ export function recoveryService(
 
   // Fork (#28): a routine-execution issue whose routine has since completed a
   // newer run with the same dispatch fingerprint is stale; cancel it instead
-  // of recovering it.
-  async function suppressSupersededRoutineExecutionRecovery(issue: typeof issues.$inferSelect) {
+  // of recovering it. Reuse the transaction that already holds the issue lock.
+  async function suppressSupersededRoutineExecutionRecovery(
+    issue: Pick<RecoveryIssue, "id" | "companyId" | "identifier" | "originKind" | "originRunId">,
+    tx: DbTransaction,
+  ) {
     if (issue.originKind !== "routine_execution" || !issue.originRunId) return null;
 
-    const currentRun = await db
+    const currentRun = await tx
       .select()
       .from(routineRuns)
       .where(and(
@@ -4308,7 +4311,7 @@ export function recoveryService(
       .then((rows) => rows[0] ?? null);
     if (!currentRun?.dispatchFingerprint) return null;
 
-    const newerCompletedRun = await db
+    const newerCompletedRun = await tx
       .select({
         id: routineRuns.id,
         linkedIssueId: routineRuns.linkedIssueId,
@@ -4336,66 +4339,62 @@ export function recoveryService(
     const message = `Routine execution superseded by a newer completed routine run (${newerIssueLabel}). Automatic recovery was suppressed to avoid acting on stale historical work.`;
     const now = new Date();
 
-    const [updated] = await db.transaction(async (tx) => {
-      await tx
-        .update(routineRuns)
-        .set({
-          status: "superseded",
-          coalescedIntoRunId: newerCompletedRun.id,
-          failureReason: message,
-          completedAt: currentRun.completedAt ?? now,
-          updatedAt: now,
-        })
-        .where(eq(routineRuns.id, currentRun.id));
+    await tx
+      .update(routineRuns)
+      .set({
+        status: "superseded",
+        coalescedIntoRunId: newerCompletedRun.id,
+        failureReason: message,
+        completedAt: currentRun.completedAt ?? now,
+        updatedAt: now,
+      })
+      .where(eq(routineRuns.id, currentRun.id));
 
-      const [cancelledIssue] = await tx
-        .update(issues)
-        .set({
-          status: "cancelled",
-          completedAt: null,
-          cancelledAt: now,
-          checkoutRunId: null,
-          executionRunId: null,
-          executionAgentNameKey: null,
-          executionLockedAt: null,
-          updatedAt: now,
-        })
-        .where(eq(issues.id, issue.id))
-        .returning();
+    const [cancelledIssue] = await tx
+      .update(issues)
+      .set({
+        status: "cancelled",
+        completedAt: null,
+        cancelledAt: now,
+        checkoutRunId: null,
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+        updatedAt: now,
+      })
+      .where(eq(issues.id, issue.id))
+      .returning();
 
-      await tx.insert(issueComments).values({
-        companyId: issue.companyId,
-        issueId: issue.id,
-        authorAgentId: null,
-        authorUserId: null,
-        authorType: "system",
-        createdByRunId: null,
-        body: message,
-      });
-
-      await tx.insert(activityLog).values({
-        companyId: issue.companyId,
-        actorType: "system",
-        actorId: "system",
-        agentId: null,
-        runId: null,
-        action: "issue.updated",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          identifier: issue.identifier,
-          status: "cancelled",
-          source: "recovery.suppress_superseded_routine_execution",
-          routineRunId: currentRun.id,
-          supersededByRunId: newerCompletedRun.id,
-          supersededByIssueId: newerCompletedRun.linkedIssueId,
-        },
-      });
-
-      return [cancelledIssue];
+    await tx.insert(issueComments).values({
+      companyId: issue.companyId,
+      issueId: issue.id,
+      authorAgentId: null,
+      authorUserId: null,
+      authorType: "system",
+      createdByRunId: null,
+      body: message,
     });
 
-    return updated ?? null;
+    await tx.insert(activityLog).values({
+      companyId: issue.companyId,
+      actorType: "system",
+      actorId: "system",
+      agentId: null,
+      runId: null,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        identifier: issue.identifier,
+        status: "cancelled",
+        source: "recovery.suppress_superseded_routine_execution",
+        routineRunId: currentRun.id,
+        supersededByRunId: newerCompletedRun.id,
+        supersededByIssueId: newerCompletedRun.linkedIssueId,
+      },
+    });
+
+    return cancelledIssue ?? null;
   }
 
   async function escalateStrandedAssignedIssue(input: {
@@ -4480,7 +4479,7 @@ export function recoveryService(
       }, { tx, publications, postCommitActions });
     }
 
-    const supersededRoutineExecution = await suppressSupersededRoutineExecutionRecovery(input.issue);
+    const supersededRoutineExecution = await suppressSupersededRoutineExecutionRecovery(input.issue, tx);
     if (supersededRoutineExecution) return supersededRoutineExecution;
 
     const recoveryCause = resolveStrandedRecoveryCause(

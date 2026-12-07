@@ -1925,21 +1925,26 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
             const [other] = await db.insert(agents).values({ companyId, name: "Other worker", role: "engineer",
               adapterType: "codex_local" }).returning();
             const actorRunId = randomUUID();
-            await db.insert(heartbeatRuns).values({ id: actorRunId, companyId, agentId, status: "running", contextSnapshot: {} });
+            const otherRunId = randomUUID();
+            await db.insert(heartbeatRuns).values([
+              { id: actorRunId, companyId, agentId, status: "running", contextSnapshot: {} },
+              { id: otherRunId, companyId, agentId: other!.id, status: "running", contextSnapshot: {} },
+            ]);
             // Neither a rejected checkout nor stale checkout adoption may erase
             // the exact pending retry claim, including mixed checkout owners.
             for (const checkoutRunId of [null, runId, sourceRunId]) {
               await db.update(issues).set({ checkoutRunId }).where(eq(issues.id, issueId));
               expect(await svc.clearExecutionRunIfTerminal(issueId)).toBe(false);
               expect(await svc.clearCheckoutRunIfTerminal(issueId)).toBe(false);
-              await expect(svc.checkout(issueId, other!.id, ["in_progress"], actorRunId)).rejects.toMatchObject({ status: 409 });
-              await expect(svc.assertCheckoutOwner(issueId, other!.id, actorRunId)).rejects.toMatchObject({ status: 409 });
+              await expect(svc.checkout(issueId, other!.id, ["in_progress"], otherRunId)).rejects.toMatchObject({ status: 409 });
+              await expect(svc.assertCheckoutOwner(issueId, other!.id, otherRunId)).rejects.toMatchObject({ status: 409 });
               await expect(svc.checkout(issueId, agentId, ["in_progress"], actorRunId)).rejects.toMatchObject({ status: 409 });
               await expect(svc.assertCheckoutOwner(issueId, agentId, actorRunId)).rejects.toMatchObject({ status: 409 });
               expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId).toBe(runId);
             }
             await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
-            await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, actorRunId));
+            await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() })
+              .where(inArray(heartbeatRuns.id, [actorRunId, otherRunId]));
           }
           await heartbeat.sweepStaleIssueLocks();
           expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId).toBe(runId);
@@ -6016,29 +6021,13 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const heartbeat = heartbeatService(db);
     await heartbeat.resumeQueuedRuns();
 
-    const runs = await waitForValue(async () => {
-      const rows = await selectRecoveryRunsByAgent(agentId);
-      if (rows.length < 2) return null;
-      // Gate on the *terminal* write of the background recovery, not the
-      // intermediate retry-run commit. recordPlanApprovalResumeFailureRetry
-      // writes the system comment first and updates the interaction
-      // result.resumeFailure last (heartbeat.ts:5627 then :5632), so once
-      // resumeFailure.status is observed the comment + issue update are also
-      // committed and every assertion below is race-free.
-      const interactionRow = await db
-        .select({ result: issueThreadInteractions.result })
-        .from(issueThreadInteractions)
-        .where(eq(issueThreadInteractions.id, interactionId))
-        .then((interactionRows) => interactionRows[0] ?? null);
-      const result = interactionRow?.result ?? null;
-      const resumeFailure =
-        result && "resumeFailure" in result ? result.resumeFailure : null;
-      return resumeFailure?.status === "retrying" ? rows : null;
-    });
+    // Wait for recovery to finish before teardown can cancel a slow run.
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await selectRecoveryRunsByAgent(agentId);
     expect(runs).toHaveLength(2);
 
-    const failedRun = runs?.find((row) => row.id === runId);
-    const retryRun = runs?.find((row) => row.id !== runId);
+    const failedRun = runs.find((row) => row.id === runId);
+    const retryRun = runs.find((row) => row.id !== runId);
     expect(failedRun).toMatchObject({
       status: "failed",
       errorCode: "adapter_failed",
