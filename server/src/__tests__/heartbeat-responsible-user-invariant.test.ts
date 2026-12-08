@@ -217,9 +217,13 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     expect(completed?.contextSnapshot?.originIdentityContextId).toBeUndefined();
     expect(completed?.contextSnapshot?.retryOfRunId).toBeUndefined();
     expect(completed?.contextSnapshot?.wakeCommentIds).toEqual([commentId]);
+    expect(mockAdapterExecute).toHaveBeenCalledWith(expect.objectContaining({ runId: receipt.runId }));
+    // The first execution can schedule a disposition repair. Replaying the
+    // saved interrupt must not dispatch anything beyond that settled work.
+    const executions = mockAdapterExecute.mock.calls.length;
     await heartbeat.resumeQueuedCommentInterrupt(companyId, queueId);
-    expect(mockAdapterExecute).toHaveBeenCalledOnce();
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(executions);
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     expect(runs.every(run => run.responsibleUserId === operatorId && run.status === "succeeded")).toBe(true);
     expect((await db.select().from(issueComments).where(eq(issueComments.id, commentId)))[0].authorUserId).toBe(ownerUserId);
