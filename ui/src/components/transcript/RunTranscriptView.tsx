@@ -914,7 +914,7 @@ function TranscriptToolRow({ item, density, decision }: {
       >
         <ToolFamilyIcon name={item.name} className="size-3.5 shrink-0" />
         <span className="shrink-0">{name}</span>
-        <span className={cn("min-w-0 flex-1 truncate font-mono", ANALYTICS_MASK_CLASS)} title={target ?? undefined}>{target}</span>
+        <span className={cn("min-w-0 flex-1 truncate font-mono", ANALYTICS_MASK_CLASS)}>{target}</span>
         <ToolDecisionBadge decision={decision} />
         <span className={cn("shrink-0", item.status === "error" && "text-destructive")}>{status}</span>
         <ChevronRight className={cn("size-3.5 shrink-0", open && "rotate-90")} aria-hidden="true" />
@@ -974,7 +974,7 @@ function TranscriptToolGroup({ block, density, toolDecisionMaps }: {
       {open && (
         <ol id={historyId} className="space-y-1 pl-5" aria-label="Tool calls">
           {block.items.map((item, index) => (
-            <TranscriptToolRow key={item.toolUseId ?? item.ts + ":" + index} item={item} density={density} decision={decisions[index] ?? null} />
+            <TranscriptToolRow key={`${item.toolUseId ?? item.ts}:${index}`} item={item} density={density} decision={decisions[index] ?? null} />
           ))}
         </ol>
       )}

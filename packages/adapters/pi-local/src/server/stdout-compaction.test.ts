@@ -370,8 +370,47 @@ describe("replay through Paperclip parsers", () => {
     const second = createPiStdoutParser();
     const expected = { kind: "tool_result", ts, toolUseId: "tc-1", toolName: "bash", content: "output", isError: true };
     expect(first.parseLine(line, ts)).toContainEqual(expected);
-    expect(first.parseLine(line, ts)).not.toContainEqual(expected);
     expect(second.parseLine(line, ts)).toContainEqual(expected);
+  });
+
+  it("retains a later invocation when Pi reuses a provider tool ID across turns", () => {
+    const { parseLine } = createPiStdoutParser();
+    const tool = { toolCallId: "bash_0", toolName: "bash" };
+    const events = ["first", "second"].flatMap((content, turn) => [
+      { type: "turn_start" },
+      { type: "tool_execution_start", ...tool },
+      { type: "tool_execution_end", ...tool, result: content, isError: turn === 1 },
+      { type: "turn_end", toolResults: [{ ...tool, content, isError: turn === 1 }] },
+    ]);
+    const entries = events.flatMap((event) => parseLine(JSON.stringify(event), "2026-07-24T00:00:00Z"));
+    expect(entries.filter((entry) => entry.kind === "tool_call")).toHaveLength(2);
+    expect(entries.filter((entry) => entry.kind === "tool_result")).toEqual([
+      expect.objectContaining({ toolUseId: "bash_0", content: "first", isError: false }),
+      expect.objectContaining({ toolUseId: "bash_0", content: "second", isError: true }),
+    ]);
+  });
+
+  it("matches anonymous tool results even when same-name parallel calls finish out of order", () => {
+    const { parseLine } = createPiStdoutParser();
+    const tool = { toolCallId: "", toolName: "read" };
+    const events = [
+      { type: "tool_execution_start", ...tool, args: { path: "only" } },
+      { type: "tool_execution_end", ...tool, result: "only" },
+      { type: "turn_end", toolResults: [{ ...tool, content: "only" }] },
+      { type: "tool_execution_start", ...tool, args: { path: "first" } },
+      { type: "tool_execution_start", ...tool, args: { path: "second" } },
+      { type: "tool_execution_end", ...tool, result: "second" },
+      { type: "tool_execution_end", ...tool, result: "first", isError: true },
+      { type: "turn_end", toolResults: [{ ...tool, content: "first", isError: true }, { ...tool, content: "second" }] },
+    ];
+    const entries = events.flatMap((event) => parseLine(JSON.stringify(event), "2026-07-24T00:00:00Z"));
+    const calls = entries.filter((entry) => entry.kind === "tool_call");
+    expect(new Set(calls.map((call) => call.toolUseId)).size).toBe(3);
+    expect(entries.filter((entry) => entry.kind === "tool_result")).toEqual([
+      expect.objectContaining({ toolUseId: calls[0]?.toolUseId, content: "only", isError: false }),
+      expect.objectContaining({ toolUseId: calls[1]?.toolUseId, content: "first", isError: true }),
+      expect.objectContaining({ toolUseId: calls[2]?.toolUseId, content: "second", isError: false }),
+    ]);
   });
 
   it("Paperclip progress events stay out of the UI transcript", () => {
