@@ -29,15 +29,18 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const [company] = await db.insert(companies).values({ name: "Resource wait", issuePrefix: `W${id.slice(0, 7)}` }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Migrated agent",
       adapterType: "paperclip_runner", status: "idle", lifecycleState: "ready" }).returning();
+    // These cases exercise stop proof for runs from the current server boot.
+    const finishedAt = new Date();
+    const startedAt = new Date(finishedAt.getTime() - 1_000);
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
       status: "cancelled", invocationSource: "on_demand", errorCode, runtimeMode: "legacy", executionStage,
-      startedAt: new Date("2000-01-01T00:00:00Z"), finishedAt: new Date("2000-01-01T00:00:01Z"),
-      controllerBootId: legacyControllerBootId, controllerLeaseExpiresAt: new Date("2000-01-01T00:01:00Z"),
+      startedAt, finishedAt,
+      controllerBootId: legacyControllerBootId, controllerLeaseExpiresAt: finishedAt,
       runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
       resultJson: {
         executionRecovery: { kind: errorCode === "workspace_busy" ? "workspace_wait" : "ai_connection_wait", providerWorkStarted: false },
         cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
-          reason: "Waiting for a resource", recordedAt: "2000-01-01T00:00:01Z" },
+          reason: "Waiting for a resource", recordedAt: finishedAt.toISOString() },
       },
     }).returning();
     return { agent, run };

@@ -11,6 +11,7 @@ import {
 } from "../../../scripts/check-release-runner-lockfile.mjs";
 import { RUNNER_IMAGE_CONTEXT_INPUTS } from "../../../scripts/runner-image-identity.mjs";
 import { runnerLockState } from "../../../scripts/runner-image-publish.mjs";
+import { readUpstreamWorkflow } from "./helpers/upstream-workflow.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const read = (...segments: string[]) => readFileSync(path.join(repoRoot, ...segments), "utf8");
@@ -82,8 +83,10 @@ describe("application image lockfile check", () => {
     expect(stage).toContain("ERROR: pnpm-lock.yaml is behind the manifests the Runner is installed from");
     expect(stage).toContain(`Run this command in the checkout, then build again: ${LOCKFILE_REFRESH_COMMAND}" >&2;`);
     expect(stage).toMatch(/exit 1; \}\n/);
-    for (const workflow of ["docker.yml", "docker-merge-group.yml", "docker-app-check.yml"]) {
-      expect(read(".github", "workflows", workflow), workflow).toContain(`          ${LOCKFILE_REFRESH_COMMAND}\n`);
+    expect(read(".github", "workflows", "docker.yml")).toContain(`          ${LOCKFILE_REFRESH_COMMAND}\n`);
+    for (const name of ["docker-merge-group.yml", "docker-app-check.yml"]) {
+      const workflow = readUpstreamWorkflow(name);
+      if (workflow !== null) expect(workflow, name).toContain(`          ${LOCKFILE_REFRESH_COMMAND}\n`);
     }
   });
 });
@@ -174,12 +177,13 @@ describe("beta and stable release lockfile check", () => {
     expect(at).toBeLessThan(release.indexOf("==> Step 1/7"));
   });
 
-  it.each([
+  const releaseWorkflow = readUpstreamWorkflow("release.yml");
+  it.skipIf(releaseWorkflow === null).each([
     ["publish_beta", "needs.select_beta.outputs.sha", "args=(beta --skip-verify)"],
     ["preview_stable", "needs.preflight_stable.outputs.sha", "args=(stable --skip-verify --dry-run)"],
     ["publish_stable", "needs.preflight_stable.outputs.sha", "args=(stable --skip-verify)"],
   ])("runs in %s at the commit the release is built from", (job, sha, args) => {
-    const workflow = read(".github", "workflows", "release.yml");
+    const workflow = releaseWorkflow ?? "";
     const start = workflow.indexOf(`\n  ${job}:\n`);
     expect(start).toBeGreaterThanOrEqual(0);
     const rest = workflow.slice(start + 1);

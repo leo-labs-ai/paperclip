@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, budgetEvaluationWork, budgetIncidents, budgetPolicies, companies, createDb } from "@paperclipai/db";
+import { agents, budgetEvaluationWork, budgetIncidents, budgetPolicies, companies, createDb, issues } from "@paperclipai/db";
 import { budgetService, budgetServiceInTransaction, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { costService } from "../services/costs.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -20,15 +20,16 @@ const support = await getEmbeddedPostgresTestSupport();
     await temp?.cleanup();
   });
   async function fixture() {
-    const companyId = randomUUID(), agentId = randomUUID();
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Budget controls", issuePrefix: `C${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Charge fixture" });
     const policy = await budgetService(db).upsertPolicy(companyId, { scopeType: "company", scopeId: companyId, amount: 100 }, null);
     await flushBudgetEvaluationWork(db, { companyId });
-    return { companyId, agentId, policyId: policy.policyId };
+    return { companyId, agentId, issueId, policyId: policy.policyId };
   }
-  async function charge(f: { companyId: string; agentId: string }, costCents: number, occurredAt = new Date()) {
-    return costService(db).createEvent(f.companyId, { agentId: f.agentId, provider: "openai", model: "fixture", costCents,
+  async function charge(f: { companyId: string; agentId: string; issueId: string }, costCents: number, occurredAt = new Date()) {
+    return costService(db).createEvent(f.companyId, { agentId: f.agentId, issueId: f.issueId, provider: "openai", model: "fixture", costCents,
       occurredAt, idempotencyKey: randomUUID() });
   }
   const pending = (companyId: string) => db.select().from(budgetEvaluationWork).where(eq(budgetEvaluationWork.companyId, companyId));

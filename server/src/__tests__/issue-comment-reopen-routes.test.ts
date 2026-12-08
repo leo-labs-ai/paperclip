@@ -606,7 +606,7 @@ describe("issue comment reopen routes", () => {
         then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([]).then(resolve),
         orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
       })) };
-      if (name === "heartbeat_runs") return { where: (condition?: unknown) => {
+      if (name === "heartbeat_runs" && !isHeartbeatRunIdSelection(table, selection)) return { where: (condition?: unknown) => {
         const query = mockDbSelectWhere(condition, table, selection);
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };
       } };
@@ -754,6 +754,7 @@ describe("issue comment reopen routes", () => {
   it.each(["comment", "update"])("accepts an authorized cross-task %s without restoring the target's files", async operation => {
     const issue = { ...makeIssue("done"), executionWorkspaceId: "33333333-3333-4333-8333-333333333333" };
     const actor = { ...agentActor(), source: "agent_jwt", runId: "66666666-6666-4666-8666-666666666666" };
+    rememberScopedRun({ id: actor.runId, companyId: issue.companyId, agentId: actor.agentId });
     mockIssueService.getById.mockResolvedValue(issue);
     mockIssueService.update.mockResolvedValue({ ...issue, status: "todo" });
     mockHeartbeatService.getRun.mockResolvedValue({ id: actor.runId, agentId: actor.agentId,
@@ -3039,8 +3040,8 @@ describe("issue comment reopen routes", () => {
   // no issueId/taskId) must be able to comment on an issue assigned to the
   // calling agent. The guard module is mocked in this file, so wire the real
   // `observeCrossIssueInfluence` against a minimal db fake.
-  async function installRealCrossIssueGuard(agentId: string, runId: string, targetAssigneeAgentId: string | null) {
-    const { observeCrossIssueInfluence: realObserveCrossIssueInfluence } = await vi.importActual<
+  async function installRealCrossIssueGuard(agentId: string, runId: string, targetAssigneeAgentId: string | null, priorCount = 0) {
+    const { CROSS_ISSUE_INFLUENCE_ENFORCE_AT, observeCrossIssueInfluence: realObserveCrossIssueInfluence } = await vi.importActual<
       typeof import("../services/cross-issue-influence-limit.js")
     >("../services/cross-issue-influence-limit.js");
     const inserted: Array<Record<string, unknown>> = [];
@@ -3049,11 +3050,9 @@ describe("issue comment reopen routes", () => {
         from: () => ({
           where: () => {
             if (Object.keys(selection).includes("assigneeAgentId")) {
-              return {
-                then: (resolve: (rows: unknown[]) => unknown) =>
-                  resolve(targetAssigneeAgentId === null ? [] : [{ assigneeAgentId: targetAssigneeAgentId }]),
-              };
+              return rowsThen(targetAssigneeAgentId === null ? [] : [{ assigneeAgentId: targetAssigneeAgentId }]);
             }
+            if ("count" in selection) return rowsThen([{ count: priorCount }]);
             return {
               for: () => ({
                 then: (resolve: (rows: unknown[]) => unknown) => resolve([{
@@ -3077,8 +3076,8 @@ describe("issue comment reopen routes", () => {
     const fakeDb = {
       transaction: async (callback: (value: typeof tx) => Promise<unknown>) => callback(tx),
     };
-    mockObserveCrossIssueInfluence.mockImplementation((_db: unknown, input: unknown) =>
-      realObserveCrossIssueInfluence(fakeDb as never, input as never));
+    mockObserveCrossIssueInfluence.mockImplementation((_db: unknown, input: Parameters<typeof realObserveCrossIssueInfluence>[1]) =>
+      realObserveCrossIssueInfluence(fakeDb as never, { ...input, now: CROSS_ISSUE_INFLUENCE_ENFORCE_AT }));
     return inserted;
   }
 
@@ -3098,19 +3097,20 @@ describe("issue comment reopen routes", () => {
     expect(inserted).toEqual([]);
   });
 
-  it("still rejects a context-less run commenting on another agent's issue", async () => {
+  it("rejects a comment on another agent's issue when a context-less run has spent its cap", async () => {
     const agentA = "44444444-4444-4444-8444-444444444444";
     const agentB = "22222222-2222-4222-8222-222222222222";
     const runId = "66666666-6666-4666-8666-666666666666";
     mockIssueService.getById.mockResolvedValue({ ...makeIssue("todo"), assigneeAgentId: agentB });
-    await installRealCrossIssueGuard(agentA, runId, agentB);
+    const inserted = await installRealCrossIssueGuard(agentA, runId, agentB, 20);
 
     const res = await request(await installActor(createApp(), { ...agentActor(agentA), runId }))
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
       .send({ body: "cross-issue write from a context-less run" });
 
-    expect(res.status).toBe(403);
-    expect(res.body.details).toMatchObject({ code: "cross_issue_influence_run_context_required" });
+    expect(res.status).toBe(429);
+    expect(res.body.details).toMatchObject({ code: "cross_issue_influence_cap_exceeded", count: 21, cap: 20 });
+    expect(inserted).toEqual([expect.objectContaining({ action: "issue.cross_issue_influence_cap_rejected", runId })]);
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 

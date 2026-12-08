@@ -102,8 +102,8 @@ describeEmbeddedPostgres("Better Auth credential sign-up against the real schema
     expect(accounts).toHaveLength(1);
     expect(accounts[0]).toMatchObject({
       providerId: "credential",
-      // Better Auth 1.7.3+ no longer writes the legacy issuer column.
-      issuer: null,
+      // Paperclip supplies the legacy issuer so an older binary can still sign in.
+      issuer: "local:credential",
     });
     expect(accounts[0]?.password).toBeTruthy();
     // Frozen Better Auth 1.7.2 dist/api/routes/sign-in.mjs:320, SHA256

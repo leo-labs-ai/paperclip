@@ -23,6 +23,7 @@ afterEach(() => vi.useRealTimers());
 
 describe("unclaimed Cloud background work", () => {
   it("keeps probes and tenant requests out of SQL and auth until claim", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     let standby = true;
     const execute = vi.fn().mockResolvedValue([]);
     const db = { execute } as unknown as Db;
@@ -62,7 +63,11 @@ describe("unclaimed Cloud background work", () => {
     expect(claimed.status).toBe(200);
     expect(claimed.body.warmStandby).toBeUndefined();
     expect(execute).toHaveBeenCalledOnce();
-    execute.mockRejectedValueOnce(new Error("offline"));
+    execute.mockRejectedValue(new Error("offline"));
+    const degraded = await request(app).get("/api/health");
+    expect(degraded.status).toBe(200);
+    expect(degraded.body).toMatchObject({ status: "degraded", warning: "database_slow" });
+    vi.setSystemTime(Date.now() + 60_001);
     expect((await request(app).get("/api/health")).status).toBe(503);
   });
 

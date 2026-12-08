@@ -27,7 +27,8 @@ describe("board retry of accepted workspace export", () => {
   beforeAll(async () => {
     const external = resolveExternalTestDatabaseUrl("PAPERCLIP_EXPORT_RETRY_TEST_DATABASE_URL");
     if (!external) temporary = await startEmbeddedPostgresTestDatabase("workspace-export-retry-");
-    db = createDb(external ?? temporary!.connectionString);
+    // Advancing the scheduler clock should not reap live test DB connections.
+    db = createDb(external ?? temporary!.connectionString, { idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
     await db.insert(companies).values({ id: companyId, name: "Export repair", issuePrefix: "EXP" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Exporter", adapterType: "paperclip_runner" });
     await db.insert(environments).values({ id: environmentId, name: `Retained ${environmentId}`, driver: "sandbox" });

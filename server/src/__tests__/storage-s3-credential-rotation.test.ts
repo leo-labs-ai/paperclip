@@ -67,7 +67,7 @@ describe("S3 credentials that expire or rotate during a run (storage chaos ST5)"
     "waits out a window of 403 %s answers with a valid key", async (code) => {
       rejectionCode = code;
       rejectAllUntil = Date.now() + 3_000;
-      await expect(waitOutStorageOutages(() => put(provider(), "company/runs/window.json"))).resolves.toBeUndefined();
+      await expect(waitOutStorageOutages(() => put(provider(), "company/runs/window.json"))).resolves.toMatchObject({ etag: '"v1"' });
       expect(signedWith.length).toBeGreaterThan(1);
     }, 30_000);
 

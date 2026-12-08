@@ -12,7 +12,7 @@ vi.mock("@aws-sdk/client-s3", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@aws-sdk/client-s3")>();
   return {
     ...actual,
-    S3Client: class {
+    S3Client: class extends actual.S3Client {
       send = send;
     },
   };

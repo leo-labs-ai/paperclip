@@ -1378,11 +1378,20 @@ describePostgres("heartbeat recovery module ownership", () => {
     });
     const control = createAdapterExecutionControl();
     adapterExecutionControls.set(run.id, control);
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const signal = control.controller.signal;
+    const aborted = new Promise<void>(resolve => {
+      signal.addEventListener("abort", () => {
+        // Fake the settlement wait only; SQL uses real connection timers.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        resolve();
+      }, { once: true });
+    });
     const drain = createHeartbeatRecovery(db, deps).drainRunningRunsForShutdown("SIGTERM", new Date(), [run.id]);
     try {
-      await vi.waitFor(() => expect(control.controller.signal.aborted).toBe(true));
+      await Promise.race([aborted, drain]);
+      expect(signal.aborted).toBe(true);
       await vi.advanceTimersByTimeAsync(30_000);
+      vi.useRealTimers();
       expect(await drain).toMatchObject({ interruptedRunIds: [run.id] });
       expect(deps.activeRunExecutionPromises.size).toBe(1);
       expect(deps.releaseEnvironmentLeasesForRun).not.toHaveBeenCalled();

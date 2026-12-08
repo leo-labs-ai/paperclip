@@ -1844,7 +1844,7 @@ describe("agent routes adapter validation", () => {
     const res = await requestApp(app, (baseUrl) =>
       request(baseUrl)
         .post("/api/companies/company-1/agents")
-        .send({ name: "Pi", adapterType: "pi_local", adapterConfig: { model: "clawrouter/gpt-5.6-luna" } }),
+        .send({ name: "Pi", adapterType: "pi_local", runner: "legacy", adapterConfig: { model: "clawrouter/gpt-5.6-luna" } }),
     );
 
     expect(res.status, JSON.stringify(res.body)).toBe(422);
@@ -1858,10 +1858,11 @@ describe("agent routes adapter validation", () => {
     const res = await requestApp(app, (baseUrl) =>
       request(baseUrl)
         .post("/api/companies/company-1/agents")
-        .send({ name: "Pi", adapterType: "pi_local", adapterConfig: { model: "clawrouter/gpt-5.6-luna-200k" } }),
+        .send({ name: "Pi", adapterType: "pi_local", runner: "legacy", adapterConfig: { model: "clawrouter/gpt-5.6-luna-200k" } }),
     );
 
     expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockValidatePiModel).toHaveBeenCalledWith(expect.objectContaining({ model: "clawrouter/gpt-5.6-luna-200k" }));
   });
 
   it("rejects changing a pi_local agent to an unknown model but allows edits that keep the model", async () => {
