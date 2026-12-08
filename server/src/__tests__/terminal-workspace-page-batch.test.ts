@@ -54,6 +54,8 @@ const DAY = 86_400_000;
   it("does not archive a workspace whose run starts after the page was read", async () => {
     await seed({ open: 3, held: 0, companies: 1 });
     const [workspace] = await db.select().from(executionWorkspaces).limit(1);
+    await db.update(executionWorkspaces).set({ mode: "isolated_workspace", strategyType: "git_worktree" })
+      .where(eq(executionWorkspaces.id, workspace!.id));
     const [source] = await db.select().from(issues).where(eq(issues.id, workspace!.sourceIssueId!));
     await db.update(issues).set({ status: "done", completedAt: new Date(Date.now() - 10 * DAY) }).where(eq(issues.parentId, source!.id));
     const [agent] = await db.select().from(agents).limit(1);

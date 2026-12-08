@@ -283,7 +283,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       if (stalledAppend && String(args[1]).includes("runnerd diagnostic")) { observeAppend(); await appendGate; }
       return originalAppend(...args);
     });
-    const warning = vi.spyOn(console, "warn");
+    const warning = vi.spyOn(logger, "warn");
     onTestFinished(() => { releaseAppend(); append.mockRestore(); warning.mockRestore(); });
     const output = createHeartbeatRunOutput(db, { run: f.run, runId: f.run.id, issueId: null, runLogStore: store,
       identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
@@ -368,7 +368,10 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), expect.any(Object));
       if (stalledAppend) {
         expect(settled).toMatchObject({ logBytes: null, logSha256: null });
-        expect(warning).toHaveBeenCalledWith(expect.stringContaining("final log size and hash are unknown"));
+        expect(warning).toHaveBeenCalledWith(
+          expect.objectContaining({ logRef: output.handle?.logRef }),
+          "run-log: pending writes did not settle; final size and hash are unknown",
+        );
       } else {
         const chunks = before.content.trimEnd().split("\n").map(line => JSON.parse(line).chunk);
         expect(chunks).toContain(formatNativeRunLogEvent(event));

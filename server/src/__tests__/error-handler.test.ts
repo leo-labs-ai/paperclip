@@ -156,7 +156,10 @@ describe("errorHandler", () => {
     errorHandler(err, req, res, next);
 
     expect(res.status).toHaveBeenCalledWith(500);
-    expect(captureExceptionMock).toHaveBeenCalledWith(err);
+    expect(captureExceptionMock).toHaveBeenCalledWith(expect.objectContaining({
+      message: "Failed query: [redacted]",
+      cause: expect.objectContaining({ code: "CONNECTION_ENDED" }),
+    }));
   });
 
   it("still reports other connection failures during database shutdown", () => {

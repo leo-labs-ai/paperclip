@@ -476,6 +476,8 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
   it("commits dispatch authority before provider HTTP and permits accounting while that provider waits", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const runId = await seedRun({ companyId, agentId, status: "running" });
+    const chargeIssueId = randomUUID();
+    await seedIssue({ companyId, issueId: chargeIssueId, status: "todo" });
     await budgetService(db).upsertPolicy(companyId, { scopeType: "company", scopeId: companyId,
       metric: "billed_cents", windowKind: "lifetime", amount: 100, notifyEnabled: false }, null);
     const reservation = await reserveRunBudget(db, companyId, runId, null);
@@ -528,7 +530,7 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       const beforeInputs = await db.select({ id: budgetEvaluationWork.id }).from(budgetEvaluationWork)
         .where(eq(budgetEvaluationWork.companyId, companyId));
       let charged = false;
-      charge = costService(db).createEvent(companyId, { agentId, provider: "fixture", model: "post-admission-charge",
+      charge = costService(db).createEvent(companyId, { agentId, issueId: chargeIssueId, provider: "fixture", model: "post-admission-charge",
         costCents: 100, inputTokens: 1, outputTokens: 1, occurredAt: new Date() }).then(() => { charged = true; });
       void charge.catch(() => {});
       // Phase two still owns issue/run locks and the provider is waiting.
@@ -590,6 +592,8 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
   it.each(["charge", "budget reduction"] as const)("rejects a committed %s between accounting admission and final ownership handoff", async change => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const runId = await seedRun({ companyId, agentId, status: "running" });
+    const chargeIssueId = randomUUID();
+    await seedIssue({ companyId, issueId: chargeIssueId, status: "todo" });
     const budgets = budgetService(db);
     await budgets.upsertPolicy(companyId, { scopeType: "company", scopeId: companyId,
       metric: "billed_cents", windowKind: "lifetime", amount: 100, reservationCents: "60", notifyEnabled: false }, null);
@@ -600,7 +604,7 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       const value = await transaction(callback, config);
       if (!admitted) {
         admitted = true;
-        if (change === "charge") await costService(db).createEvent(companyId, { agentId, provider: "fixture",
+        if (change === "charge") await costService(db).createEvent(companyId, { agentId, issueId: chargeIssueId, provider: "fixture",
           model: "between-phase-charge", inputTokens: 1, outputTokens: 1, costCents: 50, occurredAt: new Date() });
         else await budgets.upsertPolicy(companyId, { scopeType: "company", scopeId: companyId,
           metric: "billed_cents", windowKind: "lifetime", amount: 50 }, null);
@@ -773,6 +777,8 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
   it.each(["charge", "budget reduction"] as const)("rechecks a late %s after ordinary run preparation before any provider handoff", async change => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const runId = await seedRun({ companyId, agentId, status: "running" });
+    const chargeIssueId = randomUUID();
+    await seedIssue({ companyId, issueId: chargeIssueId, status: "todo" });
     const budgets = budgetService(db);
     await budgets.upsertPolicy(companyId, { scopeType: "company", scopeId: companyId,
       metric: "billed_cents", windowKind: "lifetime", amount: 100, reservationCents: "60", notifyEnabled: false }, null);
@@ -785,7 +791,7 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     }));
     try {
       if (change === "charge") await costService(db).createEvent(companyId, {
-        agentId, provider: "test", model: "dispatch-race", costCents: 50,
+        agentId, issueId: chargeIssueId, provider: "test", model: "dispatch-race", costCents: 50,
         inputTokens: 1, outputTokens: 1, occurredAt: new Date(),
       });
       else await budgets.upsertPolicy(companyId, { scopeType: "company", scopeId: companyId,
@@ -833,12 +839,14 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
   it("denies an overrun at final handoff and leaves its budget stop to the worker", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const runId = await seedRun({ companyId, agentId, status: "running" });
+    const chargeIssueId = randomUUID();
+    await seedIssue({ companyId, issueId: chargeIssueId, status: "todo" });
     await budgetService(db).upsertPolicy(companyId, { scopeType: "company", scopeId: companyId,
       metric: "billed_cents", windowKind: "lifetime", amount: 100, notifyEnabled: false }, null);
     const reservation = await reserveRunBudget(db, companyId, runId, null);
     // The committed charge queues enforcement. Admission reads the overrun
     // immediately, while lifecycle transitions remain owned by the worker.
-    await costService(db).createEvent(companyId, { agentId, provider: "test", model: "unprojected-charge",
+    await costService(db).createEvent(companyId, { agentId, issueId: chargeIssueId, provider: "test", model: "unprojected-charge",
       inputTokens: 1, outputTokens: 1, costCents: 110, occurredAt: new Date() });
     const dispatch = vi.fn(async () => undefined);
     expect(await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({

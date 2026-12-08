@@ -5146,7 +5146,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           attachSetupRequest: () => attachQueuedSetupRequest(agent),
           dispatch: () => startNextQueuedRunForAgent(agent.id),
         },
-      );
+      ).catch(async (error) => {
+        await recordResponsibleUserResolutionFailure(error);
+        throw error;
+      });
     }
 
     if (durableRequest) throw new Error("chat_inbound_wakeup_binding_denied");

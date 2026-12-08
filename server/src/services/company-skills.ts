@@ -3093,9 +3093,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         })))
         .catch(() => [] as ImportedSkill[]);
       if (bundledSkills.length === 0) continue;
-      return upsertImportedSkills(companyId, [...bundledSkills, firstTaskSkill], db, { includeFolderPath: false });
+      return upsertBundledSkills([...bundledSkills, firstTaskSkill]);
     }
-    return upsertImportedSkills(companyId, [firstTaskSkill], db, { includeFolderPath: false });
+    return upsertBundledSkills([firstTaskSkill]);
+
+    async function upsertBundledSkills(imported: ImportedSkill[]) {
+      const keys = new Set(imported.map((skill) => skill.key));
+      const existing = await readFullSkillRows(companyId, keys);
+      const bases = new Map(existing.map((skill) => [skill.key, skill]));
+      return upsertImportedSkills(companyId, imported, db, { includeFolderPath: false, bases });
+    }
   }
 
   async function readBundledSkillReleaseRegistry() {

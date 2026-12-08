@@ -504,6 +504,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const queues = decisionQueueService(db);
     const seed = () => queues.materializeSeedSources(companyId, [{ sourceKind: "approval", sourceId: approval.id, issueId: link.issueId }]);
     await seed();
+    const nextApproval = await pending(link.issueId);
     await db.execute(sql`create function approval_queue_delete_gate() returns trigger language plpgsql as $$ begin
       perform pg_advisory_xact_lock(hashtext(TG_ARGV[0])); return old; end $$`);
     await db.execute(sql`create trigger approval_queue_delete_gate after delete on decision_queue_items for each row execute function approval_queue_delete_gate(${sql.raw("'" + companyId + "'")})`);
@@ -517,7 +518,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
           where datname = current_database() and state = 'active' and wait_event = 'advisory'`);
         expect(row.count).toBeGreaterThan(0);
       }, { timeout: 5000 });
-      complete = Promise.allSettled([removed, seed()]);
+      // A missing item takes the queue lock; already-present items now use a read-only path.
+      const reseeded = queues.materializeSeedSources(companyId, [{ sourceKind: "approval", sourceId: nextApproval.id, issueId: link.issueId }]);
+      complete = Promise.allSettled([removed, reseeded]);
       await vi.waitFor(async () => {
         const [row] = await db.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
           where datname = current_database() and state = 'active' and wait_event_type = 'Lock' and wait_event <> 'advisory'`);
@@ -528,7 +531,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     }
     const results = await complete!;
     expect(results.map(result => result.status), results.filter(result => result.status === "rejected").map(result => String(result.reason?.cause?.message ?? result.reason)).join("; ")).toEqual(["fulfilled", "fulfilled"]);
-    expect(await memberships()).toHaveLength(1);
+    expect(await memberships()).toMatchObject([{ sourceId: nextApproval.id }]);
   });
 
 });

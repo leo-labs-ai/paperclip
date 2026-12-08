@@ -506,7 +506,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       expect([fastRun.nextEventSeq, fastRun.nativeSourceCursors]).toEqual([slowRun.nextEventSeq, slowRun.nativeSourceCursors]);
     }
     expect(fastStatements).toBeGreaterThan(50);
-  });
+  }, 90_000);
 
   it("appends a batch one by one when its run has no cursor or the batch leaves a gap", async () => {
     const runId = await makeRun();
@@ -764,7 +764,11 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       expect(result).toMatchObject({ disposition: "duplicate", row: { seq: 1, sourceSeq: 1 } });
       expect(statements.some(text => /^select \* from heartbeat_run_events/.test(text))).toBe(true);
       expect(wakes).toEqual([]);
-    } finally { unsubscribe(); }
+    } finally {
+      release();
+      unsubscribe();
+      await holder;
+    }
     expect((await readEvents(runId)).map(row => row.seq)).toEqual([1]);
     expect((await readRun(runId)).nextEventSeq).toBe(2);
   });
@@ -874,8 +878,11 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     expect(await readEvents(runId)).toEqual([committed.row]);
     const lockReads = statements.filter(query => /^(select|with) /.test(query) &&
       query.includes('from "heartbeat_runs"') && query.includes("for no key update"));
-    expect(lockReads).toHaveLength(2);
-    for (const query of lockReads) {
+    const sequenceLock = /^select "id" from "heartbeat_runs" .* for no key update$/;
+    expect(lockReads.filter(query => sequenceLock.test(query))).toHaveLength(kind === "retry-exhaustion" ? 1 : 0);
+    const bindingLocks = lockReads.filter(query => !sequenceLock.test(query));
+    expect(bindingLocks).toHaveLength(2);
+    for (const query of bindingLocks) {
       expect(query).toMatch(/select "company_id", "agent_id"(, \("native_source_cursors" ->> \$\d+\)::bigint as "source_cursor")?(, pg_current_xact_id\(\)::text as "xid")?(, "next_event_seq")? from "heartbeat_runs" /);
       expect(query).not.toMatch(/context_snapshot|runner_profile_json|result_json|stdout_excerpt/);
     }

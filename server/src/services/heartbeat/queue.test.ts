@@ -1558,7 +1558,9 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     try {
       await vi.waitFor(() => expect(budgetChecks).toBe(2));
       // The first run is executing while the second claim is still in progress.
-      expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(queued[0]!.id);
+      expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(queued[0]!.id, {
+        executionClaim: { ownerToken: expect.any(String), fence: expect.any(Number) },
+      });
     } finally { releaseSecondClaim(); }
     const claimed = await pass;
     expect(claimed.map(run => run.id)).toEqual([queued[0]!.id, queued[1]!.id]);

@@ -57,15 +57,6 @@ vi.mock("../adapters/index.ts", async () => {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-async function waitForRun(db: ReturnType<typeof createDb>, runId: string) {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
-    const run = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then((rows) => rows[0] ?? null);
-    if (run && run.status !== "queued" && run.status !== "running") return run;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  return db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then((rows) => rows[0] ?? null);
-}
-
 async function deleteHeartbeatRunsAfterEvents(db: ReturnType<typeof createDb>) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     await db.delete(heartbeatRunEvents);
@@ -91,6 +82,11 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
   let db!: ReturnType<typeof createDb>;
   let heartbeat!: ReturnType<typeof heartbeatService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  async function waitForRun(runId: string) {
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    return heartbeat.getRun(runId);
+  }
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-responsible-user-");
@@ -189,7 +185,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0].status).toBe("queued");
 
     await driver.onReady!(await currentAgent());
-    expect(await waitForRun(db, run.id)).toMatchObject({ status: "succeeded", responsibleUserId: ownerUserId });
+    expect(await waitForRun(run.id)).toMatchObject({ status: "succeeded", responsibleUserId: ownerUserId });
     expect(mockAdapterExecute).toHaveBeenCalledOnce();
   });
 
@@ -214,7 +210,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     await heartbeat.resumeQueuedCommentInterrupt(companyId, queueId);
     const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queueId));
     expect(receipt.status).toBe("coalesced");
-    const completed = await waitForRun(db, receipt.runId!);
+    const completed = await waitForRun(receipt.runId!);
     expect(completed?.error).toBeNull();
     expect(completed).toMatchObject({ status: "succeeded", responsibleUserId: operatorId });
     expect(completed?.activeIdentityContextId).toBeTruthy();
@@ -278,7 +274,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       payload: { issueId }, requestedByActorType: "user", requestedByActorId: operatorId,
       contextSnapshot: { responsibleUserId: operatorId } });
     expect(run?.responsibleUserId).toBe(operatorId);
-    const completed = await waitForRun(db, run!.id);
+    const completed = await waitForRun(run!.id);
     expect(completed).toMatchObject({ status: "succeeded", responsibleUserId: operatorId });
     expect(completed?.contextSnapshot?.wakeCommentIds).toEqual([commentId]);
     expect(completed?.contextSnapshot?.queuedCommentSourceWakeIds).toEqual([queueId]);
@@ -354,8 +350,8 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       finish();
     }
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
-    expect(await waitForRun(db, second!.id)).toMatchObject({ status: "succeeded", responsibleUserId: operatorId });
-    expect(await waitForRun(db, first!.id)).toMatchObject({ status: "succeeded", responsibleUserId: ownerUserId });
+    expect(await waitForRun(second!.id)).toMatchObject({ status: "succeeded", responsibleUserId: operatorId });
+    expect(await waitForRun(first!.id)).toMatchObject({ status: "succeeded", responsibleUserId: ownerUserId });
   });
 
   it("denies a manual wake of another user's private conversation", async () => {
@@ -374,7 +370,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     const run = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual",
       requestedByActorType: "agent", requestedByActorId: agentId, payload: { manualUserWake: true },
       contextSnapshot: { responsibleUserId: ownerUserId } });
-    expect((await waitForRun(db, run!.id))?.status).toBe("succeeded");
+    expect((await waitForRun(run!.id))?.status).toBe("succeeded");
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
     expect(wake.payload?.manualUserWake).toBeUndefined();
   });
@@ -410,7 +406,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       });
       expect(run).not.toBeNull();
       sourceRunIds.push(run!.id);
-      const completed = await waitForRun(db, run!.id);
+      const completed = await waitForRun(run!.id);
       expect(completed?.responsibleUserId).toBe(issueResponsibleUserId);
       expect(completed?.status).toBe("succeeded");
       // A terminal row can precede the execution's final queue/lease cleanup.
@@ -473,7 +469,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       });
 
       expect(run).not.toBeNull();
-      const completed = await waitForRun(db, run!.id);
+      const completed = await waitForRun(run!.id);
       expect(completed?.status).toBe("succeeded");
       expect(completed?.responsibleUserId).toBe(commenterUserId);
       const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -496,7 +492,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     });
 
     expect(run).not.toBeNull();
-    const completed = await waitForRun(db, run!.id);
+    const completed = await waitForRun(run!.id);
     expect(completed?.responsibleUserId).toBe(triggeringUserId);
   });
 
@@ -531,7 +527,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     expect(task).toMatchObject({ responsibleUserId: callerUserId, assigneeAgentId: callerAgent.id });
     expect(run.responsibleUserId).toBe(callerUserId);
     expect(execution.responsibleUserId).toBe(callerUserId);
-    const completed = await waitForRun(db, execution.id);
+    const completed = await waitForRun(execution.id);
     expect(completed).toMatchObject({ status: "succeeded", responsibleUserId: callerUserId });
     const [savedRoutine] = await db.select().from(routines).where(eq(routines.id, routine.id));
     expect(savedRoutine.responsibleUserId).toBe(ownerUserId);
@@ -551,7 +547,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     });
 
     expect(run).not.toBeNull();
-    const completed = await waitForRun(db, run!.id);
+    const completed = await waitForRun(run!.id);
     expect(completed?.responsibleUserId).toBe(ownerUserId);
   });
 
@@ -578,7 +574,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved" },
     });
     expect(run).not.toBeNull();
-    const completed = await waitForRun(db, run!.id);
+    const completed = await waitForRun(run!.id);
     expect(completed?.responsibleUserId).toBe(ownerUserId);
     expect(completed?.responsibleUserId).not.toBe(creatorUserId);
   });

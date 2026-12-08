@@ -311,6 +311,29 @@ describeEmbeddedPostgres("unknown X-Paperclip-Run-Id on checkout and PATCH", () 
     }
   });
 
+  it("checks a delegated activity run against its acting agent", async () => {
+    const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "Delegated activity");
+    const actorId = await seedAgent(companyId, "Acting agent");
+    const targetId = await seedAgent(companyId, "Target agent");
+    const actorRunId = await seedRun(companyId, actorId);
+    const targetRunId = await seedRun(companyId, targetId);
+    const activity = {
+      companyId,
+      actorType: "agent" as const,
+      actorId,
+      agentId: targetId,
+      action: "tool_gateway.approval_requested",
+      entityType: "agent",
+      entityId: targetId,
+    };
+
+    await expect(logActivity(ctx.db, { ...activity, runId: actorRunId })).resolves.toHaveProperty("id");
+    await expect(logActivity(ctx.db, { ...activity, runId: targetRunId })).rejects.toMatchObject({
+      status: 422,
+      message: "unknown_run_id",
+    });
+  });
+
   async function waitUntilBlocked(
     blockerPid: number,
     pending: Promise<{ status: number; body: unknown }>,

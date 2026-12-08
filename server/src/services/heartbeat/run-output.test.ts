@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { Db, heartbeatRuns } from "@paperclipai/db";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { logger } from "../../middleware/logger.js";
 import { createDurableRunLogStore } from "../run-log-store.js";
 import type { StorageProvider } from "../../storage/types.js";
 import { createHeartbeatRunOutput, isNewRunLog } from "./run-output.js";
@@ -201,6 +202,8 @@ describe("heartbeat run output log recovery", () => {
 
   it.each(["enqueue", "progress", "export"] as const)("still warns for a genuine %s failure", async phase => {
     const row = { ...newRunRow }, events = vi.fn(async () => undefined);
+    const warning = vi.spyOn(logger, "warn");
+    onTestFinished(() => { warning.mockRestore(); });
     const base = createRunRowDb(row);
     const db = { ...base,
       select: () => { throw new Error("synthetic canonical-source read failure"); },
@@ -226,8 +229,16 @@ describe("heartbeat run output log recovery", () => {
       channel.record("accepted active diagnostic");
       lease.retire();
     }
-    await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({ id: row.id, companyId: row.companyId }),
-      expect.objectContaining({ level: "warn", payload: { reason: "object_log_persistence_failed" } })));
+    if (phase === "progress") {
+      await vi.waitFor(() => expect(warning).toHaveBeenCalledWith(
+        { err: expect.objectContaining({ message: "synthetic progress write failure" }), runId: row.id },
+        "failed to flush run output progress",
+      ));
+      expect(events).not.toHaveBeenCalled();
+    } else {
+      await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({ id: row.id, companyId: row.companyId }),
+        expect.objectContaining({ level: "warn", payload: { reason: "object_log_persistence_failed" } })));
+    }
   });
 
   it("treats only a run row with no recorded log or output as new", () => {

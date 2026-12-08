@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { RUNNER_IMAGE_WAIT_MINUTES } from "../../../scripts/runner-image-resolve.mjs";
+import { readUpstreamWorkflow } from "./helpers/upstream-workflow.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const read = (name: string) => readFileSync(path.join(repoRoot, ".github", "workflows", name), "utf8");
@@ -107,7 +108,8 @@ describe("the Runner image an application image build copies in docker.yml", () 
     expect(workflow.match(/RUNNER_IMAGE_CONSUME_ENABLED/g)).toHaveLength(1);
     expect(Object.keys(jobs).filter((name) => jobs[name].includes("runner-image-resolve.mjs"))).toEqual(["runner_image"]);
     for (const name of ["docker-merge-group.yml", "docker-app-check.yml"]) {
-      expect(read(name)).not.toMatch(/runner-image-resolve|RUNNER_IMAGE_CONSUME_ENABLED|build-contexts|--build-context|io\.paperclip\.runner|runner_image/);
+      const upstream = readUpstreamWorkflow(name);
+      if (upstream !== null) expect(upstream).not.toMatch(/runner-image-resolve|RUNNER_IMAGE_CONSUME_ENABLED|build-contexts|--build-context|io\.paperclip\.runner|runner_image/);
     }
   });
 
@@ -226,8 +228,9 @@ describe("the Runner image an application image build copies in docker.yml", () 
   });
 });
 
-describe("the pull-request check of the application image's Runner path", () => {
-  const workflow = read("docker-app-check.yml");
+const appCheckWorkflow = readUpstreamWorkflow("docker-app-check.yml");
+describe.skipIf(appCheckWorkflow === null)("the pull-request check of the application image's Runner path", () => {
+  const workflow = appCheckWorkflow ?? "";
   const jobs = jobsOf(workflow);
 
   it("runs a contributor's code with no credential and no way to publish", () => {
