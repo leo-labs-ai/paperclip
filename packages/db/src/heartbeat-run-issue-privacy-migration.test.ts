@@ -208,9 +208,11 @@ describeEmbeddedPostgres("heartbeat run issue privacy migration", () => {
       FROM generate_series(1, 1001) n`;
     // A failed concurrent build must be repaired rather than skipped by
     // CREATE INDEX IF NOT EXISTS when the migration is retried.
-    await sql`DROP INDEX heartbeat_runs_company_issue_created_idx`;
-    await expect(sql.unsafe("CREATE UNIQUE INDEX CONCURRENTLY heartbeat_runs_company_issue_created_idx ON heartbeat_runs (company_id)"))
-      .rejects.toThrow();
+    await sql`DROP INDEX heartbeat_runs_company_issue_id_created_idx`;
+    await expect(sql.unsafe("CREATE UNIQUE INDEX CONCURRENTLY heartbeat_runs_company_issue_id_created_idx ON heartbeat_runs (company_id)"))
+      .rejects.toMatchObject({ code: "23505" });
+    expect(await sql`SELECT indisvalid FROM pg_index WHERE indexrelid = 'heartbeat_runs_company_issue_id_created_idx'::regclass`)
+      .toEqual([{ indisvalid: false }]);
     await sql.unsafe(`CREATE FUNCTION interrupt_privacy_batch_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         PERFORM pg_advisory_xact_lock(736319937);
@@ -262,7 +264,7 @@ describeEmbeddedPostgres("heartbeat run issue privacy migration", () => {
     const [finished] = await sql`SELECT count(*)::int AS n FROM heartbeat_runs
       WHERE company_id = ${companyId} AND scope_kind = 'issue' AND issue_id = ${issueId}`;
     expect(finished.n).toBe(1001);
-    expect(await sql`SELECT indisvalid FROM pg_index WHERE indexrelid = 'heartbeat_runs_company_issue_created_idx'::regclass`)
+    expect(await sql`SELECT indisvalid FROM pg_index WHERE indexrelid = 'heartbeat_runs_company_issue_id_created_idx'::regclass`)
       .toEqual([{ indisvalid: true }]);
     expect(await sql`SELECT hash FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`).toHaveLength(1);
   }, 30_000);

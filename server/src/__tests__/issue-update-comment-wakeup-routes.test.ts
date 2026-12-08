@@ -3,11 +3,6 @@ import request from "supertest";
 import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.js";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../services/activity-log.js", () => ({
-  logActivity: vi.fn(async () => undefined),
-  publishActivity: vi.fn(),
-}));
-
 vi.mock("../services/fast-responses.js", () => ({
   enqueueFastResponse: vi.fn(async () => undefined),
 }));
@@ -92,6 +87,8 @@ vi.mock("../services/heartbeat-run-scope.js", async (importOriginal) => ({
 
 vi.mock("../services/activity-log.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../services/activity-log.js")>(),
+  logActivity: vi.fn(async () => undefined),
+  publishActivity: vi.fn(),
   redactActivityDetails: vi.fn(async (_db: unknown, details: unknown) => details),
 }));
 
@@ -750,7 +747,7 @@ describe("issue update comment wakeups", () => {
         clientRequestId: "66666666-6666-4666-8666-666666666666",
       });
 
-    expect(res.status).toBe(201);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
     if (externalConversationState) expect(mockRunnerGoalService.projection).not.toHaveBeenCalled();
     expect(mockIssueService.addComment).toHaveBeenCalledWith(existing.id, "please handle this top-level thread comment", expect.anything(),
       expect.objectContaining({ clientRequestId: "66666666-6666-4666-8666-666666666666", mirrorToSlack: true }), expect.anything());

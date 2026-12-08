@@ -18,7 +18,8 @@ import {
   budgetIncidents,
   budgetPolicies,
 } from "@paperclipai/db";
-import { costService } from "../services/costs.ts";
+import { costService, getMonthlySpendTotal } from "../services/costs.ts";
+import { deliverBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { financeService } from "../services/finance.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -621,6 +622,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       cachedInputTokens: 400_000,
       outputTokens: 0,
       cachedTokensIncludedInInput: false,
+      costCents: 0,
       occurredAt: new Date(),
     });
 
@@ -633,7 +635,6 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const agentId = randomUUID();
     const runId = randomUUID();
     const cancelWorkForScope = vi.fn().mockResolvedValue(undefined);
-    const enforcementCosts = costService(db, { cancelWorkForScope });
 
     await db.insert(companies).values({
       id: companyId,
@@ -660,7 +661,9 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       startedAt: new Date(),
       finishedAt: new Date(),
     });
+    const policyId = randomUUID();
     await db.insert(budgetPolicies).values({
+      id: policyId,
       companyId,
       scopeType: "agent",
       scopeId: agentId,
@@ -673,7 +676,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       isActive: true,
     });
 
-    const event = await enforcementCosts.createEvent(companyId, {
+    const event = await costs.createEvent(companyId, {
       heartbeatRunId: runId,
       agentId,
       provider: "clawrouter",
@@ -687,13 +690,16 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       occurredAt: new Date(),
     });
 
+    await flushBudgetEvaluationWork(db, { companyId });
+    await deliverBudgetEnforcement(db, { cancelWorkForScope }, companyId);
+
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
-    const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
     const [incident] = await db.select().from(budgetIncidents).where(eq(budgetIncidents.companyId, companyId));
 
     expect(event.costCents).toBe(1_400);
-    expect(agent).toMatchObject({ spentMonthlyCents: 1_400, status: "paused", pauseReason: "budget" });
-    expect(company).toMatchObject({ spentMonthlyCents: 1_400 });
+    expect(agent).toMatchObject({ status: "paused", pauseReason: "budget" });
+    await expect(getMonthlySpendTotal(db, { companyId, agentId })).resolves.toBe(1_400);
+    await expect(getMonthlySpendTotal(db, { companyId })).resolves.toBe(1_400);
     expect(incident).toMatchObject({
       scopeType: "agent",
       scopeId: agentId,
@@ -702,10 +708,12 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       amountObserved: 1_400,
       status: "open",
     });
-    expect(cancelWorkForScope).toHaveBeenCalledWith({
+    expect(cancelWorkForScope).toHaveBeenCalledExactlyOnceWith({
       companyId,
       scopeType: "agent",
       scopeId: agentId,
+      createdBefore: expect.any(Date),
+      enforcement: { policyId, version: 1 },
     });
   });
 
@@ -744,7 +752,10 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         costCents: 12,
         occurredAt: new Date(),
       }),
-    ).rejects.toThrow(/must be linked to an issueId or a heartbeatRunId/i);
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { fieldErrors: { heartbeatRunId: [expect.stringMatching(/must be linked to an issueId or a heartbeatRunId/i)] } },
+    });
 
     const summary = await costs.summary(companyId);
     expect(summary.spendCents).toBe(0);
@@ -819,7 +830,9 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       adapterType: "opencode_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
     });
     await db.insert(projects).values({ id: projectId, companyId, name: "Launch" });
-    const base = { agentId, projectId, provider: "deepseek", biller: "openrouter", billingType: "metered_api" as const,
+    const heartbeatRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: heartbeatRunId, companyId, agentId, status: "completed" });
+    const base = { agentId, projectId, heartbeatRunId, provider: "deepseek", biller: "openrouter", billingType: "metered_api" as const,
       inputTokens: 100, cachedInputTokens: 0, outputTokens: 10, occurredAt: new Date() };
     await costs.createEvent(companyId, { ...base, model: "priced-model", costStatus: "reported", costCents: 137 });
     await costs.createEvent(companyId, { ...base, model: "unpriced-model", costStatus: "unpriced", costCents: 0 });
