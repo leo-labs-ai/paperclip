@@ -95,7 +95,7 @@ async function createApp(actor: any, db: any = {} as any, options: { authPublicB
   return app;
 }
 
-describe("cli auth routes", () => {
+describe("cli auth routes", { concurrent: false }, () => {
   beforeEach(async () => {
     vi.resetModules();
     vi.doUnmock("../services/index.js");
@@ -293,7 +293,7 @@ describe("cli auth routes", () => {
     expect(skillRes.status, skillRes.text || JSON.stringify(skillRes.body)).toBe(401);
   });
 
-  it.sequential("serves the invite-scoped paperclip skill anonymously for active invites", async () => {
+  it("serves the invite-scoped paperclip skill anonymously for active invites", async () => {
     const claudeHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-cli-auth-empty-"));
     vi.stubEnv("CLAUDE_HOME", claudeHome);
     const invite = {

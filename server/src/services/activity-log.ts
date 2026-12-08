@@ -202,10 +202,13 @@ export async function persistActivity(db: Db, input: LogActivityInput, receipt?:
     try {
       activity = await db.transaction(async (tx) => {
         if (runId) {
+          // A delegated operation can name its target agent separately from its actor.
+          const runOwner = input.actorType === "agent" ? input.actorId : null;
+          if (runOwner !== null && !isUuidLike(runOwner)) throw unknownRunIdError();
           await lockScopedHeartbeatRun(tx, {
             runId,
             companyId: input.companyId,
-            agentId: input.actorType === "agent" && input.agentId ? input.agentId : null,
+            agentId: runOwner,
           });
         }
         return insertActivity(tx as unknown as Db);

@@ -332,6 +332,16 @@ describeEmbeddedPostgres("issue watchdog routes", () => {
       const runId = await seedWatchdogRun({
         companyId, watchdogAgentId, watchedIssueId, watchdogIssueId,
       });
+      const competingRunId = randomUUID();
+      if (failure === "concurrent live run") {
+        const competingAgentId = await seedAgent(companyId);
+        // Bind the run before recovery locks the issue. Inserting a new bound
+        // run inside the callback would wait on that lock via the issue FK.
+        await db.insert(heartbeatRuns).values({
+          id: competingRunId, companyId, agentId: competingAgentId, status: "succeeded",
+          contextSnapshot: { issueId: watchedIssueId },
+        });
+      }
       const observed = await taskWatchdogService(db).inspectForIssue(companyId, watchedIssueId);
       const [before] = await db.select().from(issues).where(eq(issues.id, watchedIssueId));
       if (failure === "authorization change") {
@@ -349,13 +359,16 @@ describeEmbeddedPostgres("issue watchdog routes", () => {
           companyId, issueId: watchedIssueId, authorAgentId: watchdogAgentId,
           body: failure === "comment constraint" ? sql`NULL` : "Restore the next action.",
         });
-        // A different connection commits the live path while recovery is still open.
-        await db.insert(heartbeatRuns).values({
-          companyId, agentId: watchdogAgentId, status: "running",
-          contextSnapshot: { issueId: watchedIssueId },
-        });
+        if (failure === "concurrent live run") {
+          await db.update(heartbeatRuns).set({ status: "running" })
+            .where(eq(heartbeatRuns.id, competingRunId));
+        }
       }, []).then(() => null, (error: unknown) => error);
       expect(result).not.toBeNull();
+      if (failure === "concurrent live run") {
+        const [competingRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, competingRunId));
+        expect(competingRun.status).toBe("running");
+      }
       if (failure === "comment constraint") {
         const databaseError = result as { code?: string; cause?: { code?: string } };
         expect(databaseError.cause?.code ?? databaseError.code).toBe("23502");

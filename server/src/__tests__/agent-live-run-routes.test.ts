@@ -282,14 +282,15 @@ async function requestApp(
 
 describe("agent live run routes", () => {
   it.each([
-    ["", 200], ["?limit=10&agentId=agent-1&summary=true", 10],
-    ["?limit=99999", 1000], ["?limit=invalid", 200], ["?limit=-10", 1],
-  ])("bounds company history reads for %s", async (query, limit) => {
+    ["", 200, false], ["?limit=10&agentId=agent-1&summary=true", 10, false],
+    ["?limit=99999", 1000, false], ["?limit=invalid", 200, false], ["?limit=-10", 1, false],
+    ["?latestFailuresOnly=true", 200, true],
+  ])("bounds company history reads for %s", async (query, limit, latestFailuresOnly) => {
     const app = await createApp({});
     const response = await requestApp(app, baseUrl => request(baseUrl).get(`/api/companies/company-1/heartbeat-runs${query}`));
     expect(response.status).toBe(200);
     expect(mockHeartbeatService.list).toHaveBeenCalledWith("company-1", query.includes("agentId") ? "agent-1" : undefined,
-      limit, { summary: query.includes("summary=true") });
+      limit, { summary: query.includes("summary=true"), latestFailuresOnly });
     expect(mockRunSecretRedactionRegistry.redactForRuns).toHaveBeenCalled();
   });
   beforeEach(async () => {

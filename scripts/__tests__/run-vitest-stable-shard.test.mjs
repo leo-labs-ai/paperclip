@@ -122,14 +122,17 @@ function matrixEntries(text) {
     const indent = line.match(/^ */)[0].length;
     const item = line.match(/^ *- group: (\S+)/);
     if (item) {
-      current = { group: item[1], indent, keys: ["group"] };
+      current = { group: item[1], indent, keys: ["group"], values: {} };
       entries.push(current);
       continue;
     }
     if (!current) continue;
     if (indent <= current.indent) { current = null; continue; }
-    const key = line.match(/^ *([A-Za-z_]+):/);
-    if (key) current.keys.push(key[1]);
+    const key = line.match(/^ *([A-Za-z_]+):\s*(.*)$/);
+    if (key) {
+      current.keys.push(key[1]);
+      current.values[key[1]] = key[2];
+    }
   }
   return entries;
 }
@@ -331,6 +334,31 @@ const restartRecoverySuitePath =
 const cutTurnStartRetrySuitePath = "server/src/services/native-runtime/native-cut-turn-start-retry.integration.test.ts";
 const restartWaitSuites = ["lease-renewal", "preparation", "checkpoint-cost", "diskless"]
   .map(name => `server/src/services/native-runtime/native-runner-restart-${name}.integration.test.ts`);
+
+test("fork PR server, chat, and native Runner jobs cover the complete server inventory", () => {
+  const workflow = readFileSync(path.join(repoRoot, ".github", "workflows", "pr.yml"), "utf8");
+  const entries = matrixEntries(workflow);
+  const prEnv = { GITHUB_WORKFLOW: "PR" };
+  const full = dryRunJson(["--mode", "general", "--group", "general-server", "--shard-index", "0", "--shard-count", "1"], prEnv);
+  const nativeGroup = "general-server-native-runner";
+  const nativeJobs = entries.filter(entry => entry.group === nativeGroup);
+  assert.equal(nativeJobs.length, 1);
+  assert.match(workflow, /run: pnpm run test:typescript:vitest --native-server$/m);
+  const native = dryRunJson(["--mode", "general", "--group", nativeGroup], prEnv);
+
+  const chatJobs = entries.filter(entry => entry.group === "general-chat");
+  assert.ok(chatJobs.length > 1);
+  assert.deepEqual(chatJobs.map(entry => Number(entry.values.shard_index)).sort((a, b) => a - b),
+    Array.from({ length: chatJobs.length }, (_, index) => index));
+  assert.ok(chatJobs.every(entry => Number(entry.values.shard_count) === chatJobs.length));
+
+  const serverGroup = "general-server-without-chat-or-native-runner";
+  const slices = entries.filter(entry => entry.group === serverGroup).flatMap(entry => dryRunJson([
+    "--mode", "general", "--group", serverGroup,
+    "--shard-index", entry.values.shard_index, "--shard-count", entry.values.shard_count,
+  ], prEnv).selectedGeneralServerSuites);
+  assert.deepEqual([...slices, ...native.selectedGeneralServerSuites, chatSuitePath].sort(), full.selectedGeneralServerSuites.sort());
+});
 
 // Mirrors pr-trusted.yml (12 shards, called by pr.yml so GITHUB_WORKFLOW is
 // "PR"): the chat suite runs in its dedicated lanes and the cargo-dependent

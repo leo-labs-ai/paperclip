@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, budgetEvaluationWork, budgetIncidents, budgetPolicies, companies, costEvents, createDb, projects } from "@paperclipai/db";
+import { agents, budgetEvaluationWork, budgetIncidents, budgetPolicies, companies, costEvents, createDb, issues, projects } from "@paperclipai/db";
 import { budgetService, budgetServiceInTransaction, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { costService, createCostEventInTransaction } from "../services/costs.js";
 import { withAccountingTransaction, withOperationAccountingTransaction } from "../services/accounting-transaction.js";
@@ -25,15 +25,16 @@ postgres("independent accounting and deferred budget decisions", () => {
     await temp?.cleanup();
   });
   async function fixture(limit = 100) {
-    const companyId = randomUUID(), agentId = randomUUID();
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Independent accounting", issuePrefix: `X${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Charge fixture" });
     await budgetService(db).upsertPolicy(companyId, { scopeType: "company", scopeId: companyId, amount: limit }, null);
     await flushBudgetEvaluationWork(db, { companyId });
-    return { companyId, agentId };
+    return { companyId, agentId, issueId };
   }
-  function charge(agentId: string, idempotencyKey = randomUUID(), costCents = 60) {
-    return { agentId, provider: "openai", biller: "openai", model: "gpt-4", billingType: "metered_api",
+  function charge(f: { agentId: string; issueId: string }, idempotencyKey = randomUUID(), costCents = 60) {
+    return { agentId: f.agentId, issueId: f.issueId, provider: "openai", biller: "openai", model: "gpt-4", billingType: "metered_api",
       costCents, occurredAt: new Date(), idempotencyKey };
   }
   async function pending(companyId: string) {
@@ -42,7 +43,7 @@ postgres("independent accounting and deferred budget decisions", () => {
 
   it("records every concurrent charge, then coalesces one recoverable hard-stop transition", async () => {
     const f = await fixture();
-    await Promise.all([costService(db).createEvent(f.companyId, charge(f.agentId)), costService(db).createEvent(f.companyId, charge(f.agentId))]);
+    await Promise.all([costService(db).createEvent(f.companyId, charge(f)), costService(db).createEvent(f.companyId, charge(f))]);
     expect((await pending(f.companyId))).toHaveLength(2);
     expect((await db.select().from(companies).where(eq(companies.id, f.companyId)))[0].pauseReason).toBeNull();
     await Promise.all([flushBudgetEvaluationWork(db, f), flushBudgetEvaluationWork(db, f)]);
@@ -60,13 +61,13 @@ postgres("independent accounting and deferred budget decisions", () => {
     const ready = new Promise<void>(resolve => { inserted = resolve; });
     const gate = new Promise<void>(resolve => { release = resolve; });
     const earlier = withOperationAccountingTransaction(db, f.companyId, async (tx, publications) => {
-      await createCostEventInTransaction(tx, f.companyId, charge(f.agentId), publications);
+      await createCostEventInTransaction(tx, f.companyId, charge(f), publications);
       inserted();
       await gate;
     });
     try {
       await ready;
-      await costService(db).createEvent(f.companyId, charge(f.agentId));
+      await costService(db).createEvent(f.companyId, charge(f));
       expect(await flushBudgetEvaluationWork(db, f)).toBe(1);
       release();
       await earlier;
@@ -78,7 +79,7 @@ postgres("independent accounting and deferred budget decisions", () => {
 
   it("does not create more work or audit charges on identical receipt replay", async () => {
     const f = await fixture();
-    const receipt = charge(f.agentId, randomUUID(), 1);
+    const receipt = charge(f, randomUUID(), 1);
     const events = await Promise.all([costService(db).createEvent(f.companyId, receipt), costService(db).createEvent(f.companyId, receipt)]);
     expect(events[0].id).toBe(events[1].id);
     expect(await pending(f.companyId)).toHaveLength(1);
@@ -91,10 +92,10 @@ postgres("independent accounting and deferred budget decisions", () => {
   // evaluator is still behind, and an old input under the limit never refuses.
   it("admits limited work while inputs await evaluation, and refuses a reached hard stop inline", async () => {
     const f = await fixture(1000);
-    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 1));
+    await costService(db).createEvent(f.companyId, charge(f, randomUUID(), 1));
     await db.update(budgetEvaluationWork).set({ createdAt: new Date(Date.now() - 16_000) }).where(eq(budgetEvaluationWork.companyId, f.companyId));
     expect((await budgetService(db).evaluateAdmission(f.companyId, f.agentId)).block).toBeNull();
-    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 1000));
+    await costService(db).createEvent(f.companyId, charge(f, randomUUID(), 1000));
     expect(await pending(f.companyId)).not.toHaveLength(0);
     expect((await budgetService(db).evaluateAdmission(f.companyId, f.agentId)).block?.reason).toMatch(/hard-stop/);
     await flushBudgetEvaluationWork(db, f);
@@ -103,12 +104,12 @@ postgres("independent accounting and deferred budget decisions", () => {
 
   it("retains policy raise and manual pause when evaluation races them", async () => {
     const f = await fixture();
-    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 120));
+    await costService(db).createEvent(f.companyId, charge(f, randomUUID(), 120));
     await Promise.all([flushBudgetEvaluationWork(db, f), budgetService(db).upsertPolicy(f.companyId,
       { scopeType: "company", scopeId: f.companyId, amount: 1000 }, null)]);
     expect((await db.select().from(companies).where(eq(companies.id, f.companyId)))[0].pauseReason).toBeNull();
     await db.update(companies).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(companies.id, f.companyId));
-    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 1));
+    await costService(db).createEvent(f.companyId, charge(f, randomUUID(), 1));
     await flushBudgetEvaluationWork(db, f);
     expect((await db.select().from(companies).where(eq(companies.id, f.companyId)))[0].pauseReason).toBe("manual");
   });
@@ -121,7 +122,7 @@ postgres("independent accounting and deferred budget decisions", () => {
     for (const agentId of [f.agentId, otherAgentId]) await service.upsertPolicy(f.companyId,
       { scopeType: "agent", scopeId: agentId, amount: 1000 }, null);
     await flushBudgetEvaluationWork(db, f);
-    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 1000));
+    await costService(db).createEvent(f.companyId, charge(f, randomUUID(), 1000));
     await db.update(budgetEvaluationWork).set({ createdAt: new Date(Date.now() - 16_000) }).where(eq(budgetEvaluationWork.companyId, f.companyId));
     // The unevaluated charge reaches this agent's hard stop and refuses it
     // inline; the other agent's separate limit is untouched.
@@ -131,7 +132,7 @@ postgres("independent accounting and deferred budget decisions", () => {
 
   it("evaluates many distinct scopes without exceeding PostgreSQL's aggregate column limit", async () => {
     const f = await fixture(1000);
-    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 1));
+    await costService(db).createEvent(f.companyId, charge(f, randomUUID(), 1));
     const policies: SpendPolicy[] = [{ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
       windowKind: "lifetime", metric: "billed_cents" }, ...Array.from({ length: 450 }, () => ({
       companyId: f.companyId, scopeType: "project", scopeId: randomUUID(), windowKind: "lifetime", metric: "billed_cents",
@@ -156,7 +157,7 @@ postgres("independent accounting and deferred budget decisions", () => {
     try {
       await ready;
       legacy = withAccountingTransaction(db, f.companyId, async () => { legacyFinished = true; });
-      await costService(db).createEvent(f.companyId, charge(f.agentId));
+      await costService(db).createEvent(f.companyId, charge(f));
       expect(legacyFinished).toBe(false);
       expect(await pending(f.companyId)).toHaveLength(1);
     } finally { release(); await holding; await legacy; }
@@ -183,7 +184,7 @@ postgres("independent accounting and deferred budget decisions", () => {
     }
     try {
       await bounded(Promise.race([ready, policy]), "policy prepared");
-      await bounded(costService(db).createEvent(f.companyId, { ...charge(f.agentId, randomUUID(), 120), projectId }), "charge commit");
+      await bounded(costService(db).createEvent(f.companyId, { ...charge(f, randomUUID(), 120), projectId }), "charge commit");
       expect(await bounded(flushBudgetEvaluationWork(db, f), "first evaluation")).toBe(1);
       release(); await policy;
       expect(await pending(f.companyId)).toHaveLength(1);
@@ -194,8 +195,8 @@ postgres("independent accounting and deferred budget decisions", () => {
 
   it("delivers another company's Stop when a busy company has more than a page of old inputs", async () => {
     const busy = await fixture(), healthy = await fixture();
-    await costService(db).createEvent(busy.companyId, charge(busy.agentId, randomUUID(), 120));
-    await costService(db).createEvent(healthy.companyId, charge(healthy.agentId, randomUUID(), 120));
+    await costService(db).createEvent(busy.companyId, charge(busy, randomUUID(), 120));
+    await costService(db).createEvent(healthy.companyId, charge(healthy, randomUUID(), 120));
     await db.insert(budgetEvaluationWork).values(Array.from({ length: 150 }, () => ({
       companyId: busy.companyId, agentId: busy.agentId, createdAt: new Date(Date.now() - 20_000),
     })));

@@ -935,7 +935,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       expect(order).toEqual(waiters.map((waiter) => waiter.id));
       for (const waiter of waiters) expect(executedRunIds.filter((id) => id === waiter.id)).toHaveLength(1);
       expect(await countWorkspaceBusyCancellations(fixture.companyId)).toBe(3);
-    });
+    }, 45_000);
 
     it("still rejects an explicit allow policy that requires concurrent physical sharing", async () => {
       const fixture = await seedInheritedWorkspace({

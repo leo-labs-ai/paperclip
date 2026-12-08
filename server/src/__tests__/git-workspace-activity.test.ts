@@ -93,9 +93,9 @@ describeDatabase("Git workspace activity bindings", () => {
     });
     const text = plan.map(row => row["QUERY PLAN"]).join("\n");
     expect(text).not.toMatch(/Seq Scan on heartbeat_runs/);
-    expect(text).toMatch(/heartbeat_runs_company_ctx_execution_workspace_idx/);
-    expect(text).toMatch(/heartbeat_runs_company_ctx_issue_created_idx/);
-    expect(text).toMatch(/heartbeat_runs_company_ctx_task_created_idx/);
+    for (const key of ["executionWorkspaceId", "issueId", "taskId"]) {
+      expect(text).toMatch(new RegExp(`Index Cond:[^\n]*context_snapshot ->> '${key}'`));
+    }
   });
 
   it("includes a multiply bound run exactly once", async () => {

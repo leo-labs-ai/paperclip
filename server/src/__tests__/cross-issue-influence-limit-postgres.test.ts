@@ -170,7 +170,7 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
     expect(recorded).toHaveLength(0);
   });
 
-  it("fails closed for a context-less run writing to an issue assigned to another agent", async () => {
+  it("charges writes to another agent's issue against an unscoped run's budget", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const otherAgentId = randomUUID();
@@ -227,15 +227,16 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
       targetIssueId,
       kind: "comment",
       now: CROSS_ISSUE_INFLUENCE_ENFORCE_AT,
-    })).rejects.toMatchObject({
-      status: 403,
-      details: { code: "cross_issue_influence_run_context_required" },
+    })).resolves.toMatchObject({
+      allowed: true,
+      mode: "enforce",
+      count: 1,
     });
 
     const recorded = await db
       .select({ action: activityLog.action })
       .from(activityLog)
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, runId)));
-    expect(recorded).toHaveLength(0);
+    expect(recorded).toEqual([{ action: "issue.cross_issue_influence_observed" }]);
   });
 });

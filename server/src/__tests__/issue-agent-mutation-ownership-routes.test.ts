@@ -127,6 +127,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   getActiveRunForAgent: vi.fn(async (): Promise<unknown> => null),
   getQueuedAssignmentRunForIssue: vi.fn(async (): Promise<unknown> => null),
   cancelRun: vi.fn(async (): Promise<unknown> => null),
+  cancelIssueInvocations: vi.fn(async () => ({ runIds: [] as string[], wakeupIds: [] as string[] })),
   resumeTaskRetry: vi.fn(async () => undefined),
 }));
 const mockRunnerGoalService = vi.hoisted(() => ({
@@ -497,8 +498,8 @@ function createRunContextDb(
         return buildQuery(selection, getTableName(table) === "chat_conversations", getTableName(table) === "issue_recovery_actions", undefined, getTableName(table) === "heartbeat_runs");
       }),
     })),
-    insert: vi.fn(() => ({
-      values: vi.fn(() => {
+    insert: vi.fn((_table: Parameters<typeof getTableName>[0]) => ({
+      values: vi.fn((_values: Record<string, unknown>) => {
         const pending = Promise.resolve(undefined);
         return Object.assign(pending, {
           returning: vi.fn(async () => [{ id: "88888888-8888-4888-8888-888888888888" }]),
@@ -3016,11 +3017,21 @@ describe("agent issue mutation checkout ownership", () => {
     it.each([
       ["legacy", "in_progress"], ["legacy", "in_review"], ["native", "in_progress"], ["native", "in_review"],
     ])("persists a %s run's human handoff from %s without cancelling the run", async (runtimeMode, status) => {
-      mockIssueService.getById.mockResolvedValue(makeIssue({ status, executionRunId: ownerRunId }));
+      const existing = makeIssue({ status, executionRunId: ownerRunId });
+      mockIssueService.getById.mockResolvedValue(existing);
       mockHeartbeatService.getRun.mockResolvedValue({ ...runningRun, runtimeMode });
       mockHeartbeatService.cancelRun.mockRejectedValue(new Error("Execution is still stopping; termination has not been verified."));
 
-      const res = await request(handoffApp({ ...ownerActor(), source: "agent_jwt" }))
+      const db = createRunContextDb({}, ownerAgentId, ownerRunId, [], true);
+      mockIssueService.update.mockImplementation(async (_id, patch) => {
+        const changes = Object.fromEntries(
+          (["assigneeAgentId", "assigneeUserId", "status"] as const)
+            .filter(field => patch[field] !== undefined && existing[field] !== patch[field])
+            .map(field => [field, { from: existing[field], to: patch[field] }]),
+        );
+        return { ...existing, ...patch, changes };
+      });
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }, db))
         .patch(`/api/issues/${issueId}`).send(handoff);
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
@@ -3039,11 +3050,21 @@ describe("agent issue mutation checkout ownership", () => {
         actorRunId: ownerRunId,
         actorRunStopId: null,
       });
-      expect(mockLogActivity.mock.calls.find(call => call[1].action === "issue.updated")?.[1]).toMatchObject({
+      const auditWrites = db.insert.mock.calls.flatMap(([table], index) =>
+        getTableName(table) === "activity_log"
+          ? db.insert.mock.results[index].value.values.mock.calls.map(([values]) => values)
+          : []);
+      expect(auditWrites).toContainEqual(expect.objectContaining({
+        companyId,
+        entityId: issueId,
         action: "issue.updated",
         runId: ownerRunId,
-        details: handoff,
-      });
+        details: expect.objectContaining({ changes: {
+          assigneeAgentId: { from: ownerAgentId, to: null },
+          assigneeUserId: { from: null, to: "board-user" },
+          ...(status === handoff.status ? {} : { status: { from: status, to: handoff.status } }),
+        } }),
+      }));
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
     });
 
@@ -3275,9 +3296,11 @@ describe("agent issue mutation checkout ownership", () => {
         mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...issue, ...patch }));
         const db = createRunContextDb();
         const inserted: Array<{ table: string; values: Record<string, unknown> }> = [];
-        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn(async (values: Record<string, unknown>) => {
+        const insert = db.insert.getMockImplementation()!;
+        db.insert.mockImplementation((table) => ({ values: vi.fn((values) => {
           inserted.push({ table: getTableName(table), values });
-        }) })) as typeof db.insert;
+          return insert(table).values(values);
+        }) }));
 
         const res = await request(createApp(runActor(), db)).patch(`/api/issues/${issueId}`)
           .send({ status: "done", comment: "Approved: verified the heading and signup action." });
@@ -3555,12 +3578,14 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ status: "todo" });
     });
 
-    it("leaves cancellation to the path that cancels the run", async () => {
+    it("cancels invocations scoped to the cancelled issue", async () => {
+      mockHeartbeatService.cancelIssueInvocations.mockResolvedValueOnce({ runIds: [ownerRunId], wakeupIds: [] });
       const res = await request(createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "cancelled" });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ status: "cancelled" });
-      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(ownerRunId);
+      expect(mockHeartbeatService.cancelIssueInvocations).toHaveBeenCalledWith(companyId, issueId, "Cancelled because issue reached terminal status");
+      expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: "heartbeat.cancelled", entityId: ownerRunId }));
     });
 
     it.each(["succeeded", "failed", "cancelled"])("allows the change when the lock holder already %s", async (runStatus) => {

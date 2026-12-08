@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -39,95 +39,22 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 type Db = ReturnType<typeof createDb>;
-type Heartbeat = ReturnType<typeof heartbeatService>;
 
-/**
- * The rejected value flushOutputProgress ultimately awaits. `writeFencedRunPatch`
- * chains `.returning().then()` onto the `.where()` result for its CAS read-back,
- * so a bare rejected promise here would be orphaned: the awaited chain rejects
- * once and the original rejection surfaces again as an unhandled rejection,
- * which fails the run even though every assertion passes. Returning a
- * thenable whose `returning()` yields itself keeps exactly one rejection in
- * play, whether the caller awaits `.where()` directly or continues the chain.
- */
-function rejectedFencedWrite(): Promise<never> & { returning: () => Promise<never> } {
-  const rejection = Promise.reject(
-    Object.assign(
-      new Error(
-        "canceling the wait for synchronous replication and terminating connection due to administrator command",
-      ),
-      { code: "57P01" },
-    ),
-  ) as Promise<never> & { returning: () => Promise<never> };
-  // Attach before any await so the rejection is never momentarily unobserved.
-  rejection.returning = () => rejection;
-  // The chain below always observes it; this keeps Node from flagging the tick
-  // between construction and the first `.then()` as an unhandled rejection.
-  rejection.catch(() => {});
-  return rejection;
-}
-
-/**
- * Wraps a real Db so that the specific `heartbeatRuns` update issued by
- * flushOutputProgress (identifiable by the `lastOutputSeq` field it alone
- * writes) fails with a simulated dropped-connection error, matching
- * Postgres SQLSTATE 57P01 seen in production during HA failover. All other
- * queries pass through untouched.
- */
-function withOutputProgressFlushFailureInjected(realDb: Db): Db {
-  return new Proxy(realDb, {
-    get(target, prop, receiver) {
-      if (prop === "update") {
-        return (table: unknown) => {
-          const builder = (target as unknown as { update: (t: unknown) => any }).update(table);
-          if (table !== heartbeatRuns) return builder;
-          const originalSet = builder.set.bind(builder);
-          builder.set = (values: Record<string, unknown>) => {
-            if (values && typeof values === "object" && "lastOutputSeq" in values) {
-              return { where: () => rejectedFencedWrite() };
-            }
-            return originalSet(values);
-          };
-          return builder;
-        };
-      }
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  }) as Db;
-}
-
-/**
- * Same interception point as `withOutputProgressFlushFailureInjected`, but
- * only fails the first `lastOutputSeq` write; every write after that passes
- * through to the real DB. `attemptCounter` records every write attempt
- * (failed or not) so a test can assert how many times the DB was actually
- * hit, independent of how many log chunks triggered `flushOutputProgress`.
- */
-function withOutputProgressFlushFailureInjectedOnce(realDb: Db, attemptCounter: { count: number }): Db {
-  return new Proxy(realDb, {
-    get(target, prop, receiver) {
-      if (prop === "update") {
-        return (table: unknown) => {
-          const builder = (target as unknown as { update: (t: unknown) => any }).update(table);
-          if (table !== heartbeatRuns) return builder;
-          const originalSet = builder.set.bind(builder);
-          builder.set = (values: Record<string, unknown>) => {
-            if (values && typeof values === "object" && "lastOutputSeq" in values) {
-              attemptCounter.count += 1;
-              if (attemptCounter.count === 1) {
-                return { where: () => rejectedFencedWrite() };
-              }
-            }
-            return originalSet(values);
-          };
-          return builder;
-        };
-      }
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  }) as Db;
+// A sequence counts attempted writes even when the progress transaction rolls back.
+async function failOutputProgressWrites(db: Db, failures: "all" | "first") {
+  await db.execute(sql`create sequence output_progress_attempts`);
+  await db.execute(sql`create function fail_output_progress() returns trigger language plpgsql as $$
+    declare attempt bigint;
+    begin
+      attempt := nextval('output_progress_attempts');
+      if attempt = 1 or ${sql.raw(failures === "all" ? "true" : "false")} then
+        raise exception 'simulated output-progress connection loss' using errcode = '57P01';
+      end if;
+      return new;
+    end;
+  $$`);
+  await db.execute(sql`create trigger fail_output_progress before update of last_output_seq on heartbeat_runs
+    for each row execute function fail_output_progress()`);
 }
 
 function errorHasPostgresCode(error: unknown, code: string): boolean {
@@ -155,20 +82,11 @@ async function truncateCompaniesWithDeadlockRetry(db: Db) {
   }
 }
 
-async function waitForRunToFinish(heartbeat: Heartbeat, runId: string, timeoutMs = 10_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const run = await heartbeat.getRun(runId);
-    if (run && run.status !== "queued" && run.status !== "running") return run;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  return heartbeat.getRun(runId);
-}
-
 async function seedRunTarget(db: Db) {
   const companyId = randomUUID();
   const agentId = randomUUID();
   const issueId = randomUUID();
+  const responsibleUserId = randomUUID();
   const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
   await db.insert(companies).values({
@@ -176,7 +94,21 @@ async function seedRunTarget(db: Db) {
     name: "Flush Resilience Co",
     issuePrefix,
     requireBoardApprovalForNewAgents: false,
-    defaultResponsibleUserId: "responsible-user",
+    defaultResponsibleUserId: responsibleUserId,
+  });
+  await db.insert(authUsers).values({
+    id: responsibleUserId,
+    name: "Responsible user",
+    email: `${responsibleUserId}@example.test`,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  await db.insert(companyMemberships).values({
+    companyId,
+    principalType: "user",
+    principalId: responsibleUserId,
+    membershipRole: "owner",
+    status: "active",
   });
   await db.insert(agents).values({
     id: agentId,
@@ -197,7 +129,7 @@ async function seedRunTarget(db: Db) {
     title: "Survive a dropped connection during output-progress flush",
     status: "in_progress",
     priority: "medium",
-    responsibleUserId: "responsible-user",
+    responsibleUserId,
     assigneeAgentId: agentId,
     issueNumber: 1,
     identifier: `${issuePrefix}-1`,
@@ -208,17 +140,18 @@ async function seedRunTarget(db: Db) {
 
 describeEmbeddedPostgres("heartbeat run output-progress flush resilience", () => {
   let realDb!: Db;
-  let db!: Db;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-flush-resilience-");
     realDb = createDb(tempDb.connectionString);
-    db = withOutputProgressFlushFailureInjected(realDb);
   }, 20_000);
 
   afterEach(async () => {
     adapterExecute.mockReset();
+    await realDb.execute(sql`drop trigger if exists fail_output_progress on heartbeat_runs`);
+    await realDb.execute(sql`drop function if exists fail_output_progress()`);
+    await realDb.execute(sql`drop sequence if exists output_progress_attempts`);
     await truncateCompaniesWithDeadlockRetry(realDb);
   });
 
@@ -228,12 +161,14 @@ describeEmbeddedPostgres("heartbeat run output-progress flush resilience", () =>
 
   it("completes the run and does not throw when the output-progress DB write fails", async () => {
     const { agentId, issueId } = await seedRunTarget(realDb);
+    await failOutputProgressWrites(realDb, "all");
 
     adapterExecute.mockImplementationOnce(async (input: { onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void> }) => {
       // Simulates a real child-process log chunk arriving mid-run. Before the
-      // fix, the DB error thrown by the injected proxy above propagated
+      // fix, the DB error from the output-progress transaction propagated
       // uncaught through this await and out of adapter.execute entirely.
       await input.onLog("stdout", "agent output while Postgres briefly drops the connection\n");
+      await realDb.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
       return {
         exitCode: 0,
         signal: null,
@@ -244,7 +179,7 @@ describeEmbeddedPostgres("heartbeat run output-progress flush resilience", () =>
       };
     });
 
-    const heartbeat = heartbeatService(db);
+    const heartbeat = heartbeatService(realDb);
 
     // The core regression assertion: this must resolve, not reject or crash
     // the process, even though the onLog-triggered flush fails underneath it.
@@ -257,22 +192,21 @@ describeEmbeddedPostgres("heartbeat run output-progress flush resilience", () =>
     });
     expect(run).not.toBeNull();
 
-    const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
+    await heartbeat.drainActiveRunExecutions();
+    const finishedRun = await heartbeat.getRun(run!.id);
     expect(finishedRun).toMatchObject({ status: "succeeded", errorCode: null, error: null });
     expect(adapterExecute).toHaveBeenCalledTimes(1);
 
-    // The flush itself silently failed and was never retried mid-run, so the
-    // progress fields it would have written stay at their pre-run defaults —
-    // proof the error was swallowed rather than secretly succeeding.
+    const [attempts] = await realDb.execute<{ attempted: boolean }>(sql`select is_called as attempted from output_progress_attempts`);
+    expect(attempts.attempted).toBe(true);
     expect(finishedRun?.lastOutputSeq).toBe(0);
   }, 20_000);
 
   it("bounds retries after a failed flush and recovers once the flush interval elapses", async () => {
     const { agentId, issueId } = await seedRunTarget(realDb);
-    const attemptCounter = { count: 0 };
-    const failOnceDb = withOutputProgressFlushFailureInjectedOnce(realDb, attemptCounter);
+    await failOutputProgressWrites(realDb, "first");
 
-    const startTime = new Date("2026-01-01T00:00:00.000Z");
+    const startTime = new Date();
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(startTime);
 
@@ -294,6 +228,7 @@ describeEmbeddedPostgres("heartbeat run output-progress flush resilience", () =>
         // again and succeed.
         vi.setSystemTime(new Date(startTime.getTime() + ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS + 5_000));
         await input.onLog("stdout", "chunk 4\n");
+        await realDb.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
 
         return {
           exitCode: 0,
@@ -305,7 +240,7 @@ describeEmbeddedPostgres("heartbeat run output-progress flush resilience", () =>
         };
       });
 
-      const heartbeat = heartbeatService(failOnceDb);
+      const heartbeat = heartbeatService(realDb);
       const run = await heartbeat.wakeup(agentId, {
         source: "automation",
         triggerDetail: "system",
@@ -315,11 +250,8 @@ describeEmbeddedPostgres("heartbeat run output-progress flush resilience", () =>
       });
       expect(run).not.toBeNull();
 
-      // waitForRunToFinish polls with real setTimeouts and compares against
-      // real Date.now(), so time-travel bookkeeping must not leak past the
-      // point where the mocked run has already produced its chunks.
-      vi.useRealTimers();
-      const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
+      await heartbeat.drainActiveRunExecutions();
+      const finishedRun = await heartbeat.getRun(run!.id);
       expect(finishedRun).toMatchObject({ status: "succeeded", errorCode: null, error: null });
 
       // Chunks 2 and 3 landed inside the throttle window opened by the failed
@@ -329,7 +261,8 @@ describeEmbeddedPostgres("heartbeat run output-progress flush resilience", () =>
       // emits before "chunk 1" (e.g. a fresh-session notice on a brand-new
       // agent), since those land at the same instant as the failed attempt
       // and are throttled by the same window.
-      expect(attemptCounter.count).toBe(2);
+      const [attempts] = await realDb.execute<{ count: number }>(sql`select last_value::int as count from output_progress_attempts`);
+      expect(attempts.count).toBe(2);
 
       // The recovered flush persisted chunk 4's progress, proving the run can
       // flush again once the interval has genuinely elapsed. Assert on the

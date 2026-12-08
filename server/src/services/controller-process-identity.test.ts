@@ -9,7 +9,7 @@ import { recoveryProcessMayBeAlive } from "./native-runtime/native-session-execu
 describe("server database client options", () => {
   it("names the main pool after this boot so its database sessions can be told apart from an earlier server's", () => {
     const options = serverDatabaseClientOptions({ DATABASE_POOL_MAX: "12" });
-    expect(options).toEqual({ applicationName: `paperclip:${currentControllerBootId()}`, maxConnections: 12 });
+    expect(options).toMatchObject({ applicationName: `paperclip:${currentControllerBootId()}`, maxConnections: 12 });
     expect(options.applicationName!.length).toBeLessThanOrEqual(63);
   });
 

@@ -564,9 +564,14 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    if (externalTestDatabase) { db = createDb(externalTestDatabase); return; }
+    // Advancing the MCP deadline must not also reap the fixture's idle SQL connections.
+    const options = { idleTimeoutSeconds: 0 };
+    if (externalTestDatabase) {
+      db = createDb(externalTestDatabase, options);
+      return;
+    }
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-tool-gateway-");
-    db = createDb(tempDb.connectionString);
+    db = createDb(tempDb.connectionString, options);
   }, 90_000);
 
   afterEach(async () => {
@@ -4898,8 +4903,11 @@ rl.on("line", (line) => {
       }).then((value) => ({ value, error: null }), (error: unknown) => ({ value: null, error }));
       try {
         await reading.promise;
+        if (!scenario.includes("peer reset")) {
+          await vi.advanceTimersByTimeAsync(scenario === "slow success" ? 12_000 : scenario === "explicit deadline" ? 1500 : 30_000);
+        }
+        vi.useRealTimers();
         if (scenario.includes("peer reset")) bodyController.error(scenario === "primitive peer reset" ? "peer reset" : failure);
-        else await vi.advanceTimersByTimeAsync(scenario === "slow success" ? 12_000 : scenario === "explicit deadline" ? 1500 : 30_000);
         if (scenario === "slow success") {
           expect(signal.aborted).toBe(false);
           bodyController.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: requestId, result: { content: [{ type: "text", text: "completed after twelve seconds" }] } })}\n\n`));
@@ -4969,6 +4977,7 @@ rl.on("line", (line) => {
     const remote = await startRemoteCallWithControlledBody((body) => new Response(body, { headers: { "content-type": "text/event-stream" } }));
     try {
       await vi.advanceTimersByTimeAsync(1500);
+      vi.useRealTimers();
       const question = { jsonrpc: "2.0", id: "question-1", method: "elicitation/create", params: { message: "Which folder?", requestedSchema: { type: "object" } } };
       remote.body().enqueue(new TextEncoder().encode(`data: ${JSON.stringify(question)}\n\n`));
       expectGatewayError((await remote.call).error, 409, "elicitation_required");

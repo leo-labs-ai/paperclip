@@ -5,17 +5,17 @@ import { afterEach, describe, expect, it } from "vitest";
 import { applyPendingMigrations, inspectMigrations } from "./client.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase } from "./test-embedded-postgres.js";
 
-const migration = await readFile(new URL("./migrations/0369_large_roughhouse.sql", import.meta.url), "utf8");
+const migrationFile = "0369_large_roughhouse.sql";
+const migration = await readFile(new URL(`./migrations/${migrationFile}`, import.meta.url), "utf8");
 const migrationHash = createHash("sha256").update(migration).digest("hex");
 // SQL published by this PR before its replay guards were added (14a1d73991).
 const originalMigrationHash = "bf087cbc9551b3c07aabffac45c87239ba53d1a095f03807d4ff98718028ea25";
 const statements = migration.split("--> statement-breakpoint").map(statement => statement.trim()).filter(Boolean);
-// Later migrations that redefine a CHECK constraint 0362 also defines. An
-// upgrade that runs 0362 runs these after it, in journal order, so the
-// recovery cases below leave them pending too and let the migrator run them.
+// An upgrade runs later CHECK replacements after this migration. Leave those
+// migrations pending as well so recovery finishes with the current constraints.
 const SHARED_CONSTRAINTS = ["budget_reservations_source_check", "cost_events_usage_kind_check"];
 const laterRedefining = (await Promise.all((await readdir(new URL("./migrations/", import.meta.url)))
-  .filter(name => /^\d{4}_.*\.sql$/.test(name) && Number(name.slice(0, 4)) > 362)
+  .filter(name => /^\d{4}_.*\.sql$/.test(name) && Number(name.slice(0, 4)) > Number(migrationFile.slice(0, 4)))
   .sort()
   .map(name => readFile(new URL(`./migrations/${name}`, import.meta.url), "utf8"))))
   .filter(text => SHARED_CONSTRAINTS.some(name => text.includes(`"${name}"`)))
@@ -135,7 +135,10 @@ describe("prompt injection migration replay", () => {
     expect(await rows(sql)).toEqual(beforeRows);
     const afterHistory = await history(sql);
     expect(afterHistory.slice(0, beforeHistory.length)).toEqual(beforeHistory);
-    expect(afterHistory).toHaveLength(beforeHistory.length + 1 + laterRedefining.length);
+    expect(afterHistory.slice(beforeHistory.length).map(row => row.hash)).toEqual([
+      migrationHash,
+      ...laterRedefining.map(later => later.hash),
+    ]);
     await replay(sql);
     await applyPendingMigrations(url);
     expect(await history(sql)).toEqual(afterHistory);

@@ -1823,7 +1823,7 @@ require('node:module').syncBuiltinESMExports();`);
       .rejects.toMatchObject({ details: { code: "remote_workspace_persistence_unavailable" } });
     expect((await workspace(reserved.id)).metadata).toEqual(before);
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
-    vi.stubEnv("DATABASE_URL", "");
+    vi.stubEnv("DATABASE_URL", undefined);
     expect(shouldUseRemoteWorkspaces(candidate)).toBe(false);
     expect(shouldUseRemoteWorkspaces({ ...candidate, existingWorkspace: reserved })).toBe(true);
     vi.stubEnv("DATABASE_URL", databaseUrl!);

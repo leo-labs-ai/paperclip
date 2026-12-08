@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
 import {
@@ -79,7 +80,11 @@ async function filesContaining(dir: string, marker: string): Promise<string[]> {
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) hits.push(...await filesContaining(full, marker));
-    else if ((await fs.readFile(full)).includes(marker)) hits.push(full);
+    else {
+      const bytes = await fs.readFile(full);
+      const content = full.endsWith(".gz") ? gunzipSync(bytes) : bytes;
+      if (content.includes(marker)) hits.push(full);
+    }
   }
   return hits;
 }
@@ -111,8 +116,8 @@ describeEmbeddedPostgres("deleting a connection's stored content leaves no copy 
   async function writeLog(store: RunLogStore, ids: { companyId: string; agentId: string; runId: string }, text: string) {
     const handle = await store.begin(ids);
     await store.append(handle, { stream: "stdout", chunk: text, ts: new Date().toISOString(), seq: 1 });
-    await store.finalize(handle);
-    return handle;
+    const { logRef } = await store.finalize(handle);
+    return { ...handle, logRef };
   }
 
   async function seedCompany() {

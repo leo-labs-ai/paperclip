@@ -345,7 +345,7 @@ export function errorHandler(
   // against the pool this process deliberately ended. That is shutdown, not a
   // server fault, so skip the error sinks. Any other error during shutdown is
   // still reported.
-  if (isDatabaseClosing(req) && isEndedDbPoolError(rootError)) {
+  if (isDatabaseClosing(req) && isEndedDbPoolError(err)) {
     if (!res.headersSent) {
       res.status(503).json({ error: "Server is shutting down" });
     } else {

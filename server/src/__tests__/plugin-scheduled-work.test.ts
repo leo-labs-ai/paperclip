@@ -91,15 +91,22 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await pluginJobStore(db).syncJobDeclarations(pluginId, Array.from({ length: 40 }, (_, i) => ({ jobKey: `manual-${i}`, displayName: `Manual ${i}`, schedule: "" })));
     const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.pluginId, pluginId));
     await start(); await quiet();
-    const reads = vi.spyOn(db, "select");
-    for (const job of jobs.slice(0, 15)) {
-      const run = await pluginJobStore(db).createRun({ jobId: job.id, pluginId, trigger: "manual" });
-      await pluginJobStore(db).markRunning(run.id);
-      await pluginJobStore(db).completeRun(run.id, { status: "succeeded" });
-      await vi.advanceTimersByTimeAsync(1100);
+    const previousDebug = db.$client.options.debug;
+    const refreshes: string[] = [];
+    db.$client.options.debug = (_id, query) => {
+      if (query.includes(' from "plugin_jobs" where "plugin_jobs"."status" = ')) refreshes.push(query);
+    };
+    try {
+      for (const job of jobs.slice(0, 15)) {
+        const run = await pluginJobStore(db).createRun({ jobId: job.id, pluginId, trigger: "manual" });
+        await pluginJobStore(db).markRunning(run.id);
+        await pluginJobStore(db).completeRun(run.id, { status: "succeeded" });
+        await vi.advanceTimersByTimeAsync(1100);
+      }
+      expect(refreshes.length).toBeLessThanOrEqual(1);
+    } finally {
+      db.$client.options.debug = previousDebug;
     }
-    expect(reads.mock.calls.length).toBeLessThanOrEqual(1);
-    reads.mockRestore();
     await quiet();
     expect(await runs()).toHaveLength(15);
     expect(rpc).not.toHaveBeenCalled();

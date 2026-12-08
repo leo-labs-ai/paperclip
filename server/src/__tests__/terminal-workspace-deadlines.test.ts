@@ -130,11 +130,15 @@ const realSleep = (ms: number) => new Promise(resolve => realSetTimeout(resolve,
       const startup = work.sweeps.length;
       expect(work.sweeps.reduce((sum, sweep) => sum + sweep.checked, 0)).toBe(1001);
       const before = meter.read().statements;
+      meter.startLog();
       await work.advance(2 * HOUR);
+      const log = meter.stopLog();
       const window = work.sweeps.slice(startup);
+      expect(window.length).toBeGreaterThan(0);
       expect(window.filter(sweep => sweep.targets === null)).toEqual([]);
       expect(window.every(sweep => sweep.targets?.length === 1 && sweep.targets[0] === f.target.id && sweep.checked === 1)).toBe(true);
-      expect(meter.read().statements - before).toBeLessThan(10 * Math.max(window.length, 1));
+      // The targeted sweep now includes archive authorization, policy and runtime-service checks.
+      expect(meter.read().statements - before, log.map((entry) => entry.sql).join("\n")).toBeLessThanOrEqual(15 * window.length);
     } finally { await work.stop(); }
   }, 300_000);
 

@@ -311,7 +311,7 @@ describeEmbeddedPostgres("assignment wakeup window gating and manual skip reason
     expect(stored[0]?.reason).toBe("heartbeat.wakeOnDemand.disabled");
   });
 
-  it("falls back to the agent's most recent skip reason when a repeat same-day cap block writes no new row", async () => {
+  it("records the daily cap reason for each manual wake blocked on the same day", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent({
       heartbeat: { wakeOnDemand: true, maxDailyRuns: 0 },
     });
@@ -322,21 +322,15 @@ describeEmbeddedPostgres("assignment wakeup window gating and manual skip reason
     expect(first.body.status).toBe("skipped");
     expect(first.body.reason).toBe("heartbeat.daily_run_limit");
 
-    // The daily-cap block dedupes: a second same-day skip for the same
-    // reason writes no new agentWakeupRequests row, so this request's own
-    // idempotency key matches nothing directly.
     const second = await request(app).post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand" });
     expect(second.status).toBe(202);
     expect(second.body.status).toBe("skipped");
-    // Before the fix, a miss on the exact idempotency key silently fell back
-    // to the generic "wakeup_skipped" message even though the precise reason
-    // was durably recorded moments earlier under a different key.
     expect(second.body.reason).toBe("heartbeat.daily_run_limit");
 
     const rows = await db
       .select({ reason: agentWakeupRequests.reason })
       .from(agentWakeupRequests)
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId)));
-    expect(rows).toHaveLength(1);
+    expect(rows).toEqual([{ reason: "heartbeat.daily_run_limit" }, { reason: "heartbeat.daily_run_limit" }]);
   });
 });
