@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { buildTranscript, type RunLogChunk } from "./transcript";
 import { grokLocalUIAdapter } from "./grok-local";
 import { kimiLocalUIAdapter } from "./kimi-local";
-import { piLocalUIAdapter } from "./pi-local";
 import type { UIAdapterModule } from "./types";
 
 describe("buildTranscript", () => {
@@ -72,28 +71,6 @@ describe("buildTranscript", () => {
 
     expect(first).toEqual([]);
     expect(second).toEqual([{ kind: "stdout", ts, text: "literal:finish" }]);
-  });
-
-  it("reconciles a Pi snapshot with missing deltas and retains later text blocks and turns", () => {
-    const first = {
-      role: "assistant",
-      content: [{ type: "text", text: "Hello brave world" }, { type: "text", text: "Second block" }],
-    };
-    const second = { role: "assistant", content: [{ type: "text", text: "Second turn" }] };
-    const events = [
-      { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Hello world" } },
-      { type: "message_end", message: first },
-      { type: "turn_end", message: first },
-      { type: "turn_end", message: second },
-      { type: "agent_end", messages: [first, second] },
-    ];
-    const entries = buildTranscript([{ ts, stream: "stdout", chunk: events.map((event) => JSON.stringify(event)).join("\n") }], piLocalUIAdapter);
-
-    expect(entries.flatMap((entry) => entry.kind === "assistant" ? [entry.text] : [])).toEqual([
-      "Hello brave world",
-      "Second block",
-      "Second turn",
-    ]);
   });
 
   it("converts parser failures into transcript error entries and keeps going", () => {

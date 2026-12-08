@@ -36,18 +36,14 @@ function extractTextContent(content: string | Array<{ type: string; text?: strin
   return { text, thinking };
 }
 
-type PiTextBlock = { id: string; text: string };
-
 type PiTranscriptState = {
-  textBlocks: Map<string, PiTextBlock>;
-  messageNumber: number;
-  turnEnded: boolean;
   pendingTools: Map<string, string>;
   finishedTools: Set<string>;
+  nextAnonymousTool: number;
 };
 
 function createState(): PiTranscriptState {
-  return { textBlocks: new Map(), messageNumber: 0, turnEnded: false, pendingTools: new Map(), finishedTools: new Set() };
+  return { pendingTools: new Map(), finishedTools: new Set(), nextAnonymousTool: 1 };
 }
 
 export function createPiStdoutParser() {
@@ -56,59 +52,6 @@ export function createPiStdoutParser() {
     parseLine: (line: string, ts: string) => parseLine(line, ts, state),
     reset: () => { state = createState(); },
   };
-}
-
-function startAssistantMessage(state: PiTranscriptState) {
-  state.textBlocks.clear();
-  state.messageNumber += 1;
-  state.turnEnded = false;
-}
-
-function resolveTextBlock(
-  state: PiTranscriptState,
-  index: number | "legacy",
-  kind: "assistant" | "thinking",
-): PiTextBlock {
-  const key = kind + ":" + index;
-  const existing = state.textBlocks.get(key);
-  if (existing) return existing;
-
-  // Old deltas had no index. Give that stream to the first matching block only.
-  const legacyKey = kind + ":legacy";
-  const legacy = state.textBlocks.get(legacyKey);
-  const block = legacy ?? { id: state.messageNumber + ":" + key, text: "" };
-  state.textBlocks.delete(legacyKey);
-  state.textBlocks.set(key, block);
-  return block;
-}
-
-// Pi's completed snapshots replace the stream if a delta was lost or corrected.
-function appendSnapshot(
-  state: PiTranscriptState,
-  index: number | "legacy",
-  kind: "assistant" | "thinking",
-  fullText: unknown,
-  ts: string,
-): TranscriptEntry[] {
-  if (typeof fullText !== "string") return [];
-  const block = resolveTextBlock(state, index, kind);
-  if (fullText === block.text) return [];
-  const replacesText = !fullText.startsWith(block.text);
-  const text = replacesText ? fullText : fullText.slice(block.text.length);
-  block.text = fullText;
-  return [{ kind, ts, text, delta: true, textBlock: { id: block.id, ...(replacesText ? { replace: true } : {}) } }];
-}
-
-function assistantSnapshot(state: PiTranscriptState, message: Record<string, unknown>, ts: string): TranscriptEntry[] {
-  if (message.role !== "assistant") return [];
-  if (typeof message.content === "string") return appendSnapshot(state, 0, "assistant", message.content, ts);
-  if (!Array.isArray(message.content)) return [];
-  return message.content.flatMap((part, index) => {
-    const block = asRecord(part);
-    if (block?.type === "text") return appendSnapshot(state, index, "assistant", block.text, ts);
-    if (block?.type === "thinking") return appendSnapshot(state, index, "thinking", block.thinking, ts);
-    return [];
-  });
 }
 
 export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
@@ -152,7 +95,15 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
     if (messages && messages.length > 0) {
       const lastMessage = messages[messages.length - 1];
       if (lastMessage?.role === "assistant") {
-        entries.push(...assistantSnapshot(state, lastMessage, ts));
+        const content = lastMessage.content as string | Array<{ type: string; text?: string; thinking?: string }>;
+        const { text, thinking } = extractTextContent(content);
+
+        if (thinking) {
+          entries.push({ kind: "thinking", ts, text: thinking });
+        }
+        if (text) {
+          entries.push({ kind: "assistant", ts, text });
+        }
         
         // Extract usage
         const usage = asRecord(lastMessage.usage);
@@ -190,24 +141,31 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
 
   // Turn lifecycle
   if (type === "turn_start") {
-    startAssistantMessage(state);
-    state.pendingTools.clear();
-    state.finishedTools.clear();
-    return [];
+    return []; // Skip noisy lifecycle events
   }
 
   if (type === "turn_end") {
     const message = asRecord(parsed.message);
     const toolResults = parsed.toolResults as Array<Record<string, unknown>> | undefined;
     
-    if (state.turnEnded) startAssistantMessage(state);
-    const entries = message ? assistantSnapshot(state, message, ts) : [];
-    state.turnEnded = true;
+    const entries: TranscriptEntry[] = [];
+
+    if (message) {
+      const content = message.content as string | Array<{ type: string; text?: string; thinking?: string }>;
+      const { text, thinking } = extractTextContent(content);
+
+      if (thinking) {
+        entries.push({ kind: "thinking", ts, text: thinking });
+      }
+      if (text) {
+        entries.push({ kind: "assistant", ts, text });
+      }
+    }
 
     // Process tool results - match with pending tool calls
     if (toolResults) {
       for (const tr of toolResults) {
-        const toolCallId = asString(tr.toolCallId, `tool-${Date.now()}`);
+        const toolCallId = asString(tr.toolCallId) || "anonymous-tool-" + state.nextAnonymousTool++;
         if (state.finishedTools.has(toolCallId)) continue;
         state.finishedTools.add(toolCallId);
         const content = tr.content;
@@ -244,41 +202,81 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
     return entries;
   }
 
+  // Message streaming
   if (type === "message_start") {
-    if (asRecord(parsed.message)?.role === "assistant") startAssistantMessage(state);
     return [];
   }
 
   if (type === "message_update") {
-    const update = asRecord(parsed.assistantMessageEvent);
-    if (!update) return [];
-    const eventType = asString(update.type);
-    if (!/^(thinking|text)_(delta|end)$/.test(eventType)) return [];
-    const kind = eventType.startsWith("thinking_") ? "thinking" : "assistant";
-    const index = typeof update.contentIndex === "number" ? update.contentIndex : "legacy";
-    if (state.turnEnded) startAssistantMessage(state);
-    if (eventType.endsWith("_end")) return appendSnapshot(state, index, kind, update.content, ts);
-    const text = asString(update.delta);
-    if (!text) return [];
-    const block = resolveTextBlock(state, index, kind);
-    block.text += text;
-    return [{ kind, ts, text, delta: true, textBlock: { id: block.id } }];
+    const assistantEvent = asRecord(parsed.assistantMessageEvent);
+    if (assistantEvent) {
+      const msgType = asString(assistantEvent.type);
+
+      // Handle thinking deltas
+      if (msgType === "thinking_delta") {
+        const delta = asString(assistantEvent.delta);
+        if (delta) {
+          return [{ kind: "thinking", ts, text: delta, delta: true }];
+        }
+      }
+
+      // Handle text deltas
+      if (msgType === "text_delta") {
+        const delta = asString(assistantEvent.delta);
+        if (delta) {
+          return [{ kind: "assistant", ts, text: delta, delta: true }];
+        }
+      }
+
+      // Handle thinking end - emit full thinking block
+      if (msgType === "thinking_end") {
+        const content = asString(assistantEvent.content);
+        if (content) {
+          return [{ kind: "thinking", ts, text: content }];
+        }
+      }
+
+      // Handle text end - emit full text block
+      if (msgType === "text_end") {
+        const content = asString(assistantEvent.content);
+        if (content) {
+          return [{ kind: "assistant", ts, text: content }];
+        }
+      }
+    }
+    return [];
   }
 
   if (type === "message_end") {
     const message = asRecord(parsed.message);
-    if (message?.role !== "assistant") return [];
-    if (state.turnEnded) startAssistantMessage(state);
-    return assistantSnapshot(state, message, ts);
+    if (message) {
+      const content = message.content as string | Array<{ type: string; text?: string; thinking?: string }>;
+      const { text, thinking } = extractTextContent(content);
+
+      const entries: TranscriptEntry[] = [];
+
+      // Emit final thinking block if present
+      if (thinking) {
+        entries.push({ kind: "thinking", ts, text: thinking });
+      }
+
+      // Emit final text block if present
+      if (text) {
+        entries.push({ kind: "assistant", ts, text });
+      }
+
+      return entries;
+    }
+    return [];
   }
 
   // Tool execution
   if (type === "tool_execution_start") {
-    const toolCallId = asString(parsed.toolCallId, `tool-${Date.now()}`);
+    const toolCallId = asString(parsed.toolCallId) || "anonymous-tool-" + state.nextAnonymousTool++;
     const toolName = asString(parsed.toolName, "tool");
     const args = parsed.args;
     
-    // Track this tool call for later matching
+    if (state.pendingTools.has(toolCallId) || state.finishedTools.has(toolCallId)) return [];
     state.pendingTools.set(toolCallId, toolName);
     
     return [{
@@ -295,7 +293,7 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
   }
 
   if (type === "tool_execution_end") {
-    const toolCallId = asString(parsed.toolCallId, `tool-${Date.now()}`);
+    const toolCallId = asString(parsed.toolCallId) || "anonymous-tool-" + state.nextAnonymousTool++;
     if (state.finishedTools.has(toolCallId)) return [];
     state.finishedTools.add(toolCallId);
     const toolName = asString(parsed.toolName, state.pendingTools.get(toolCallId) ?? "tool");

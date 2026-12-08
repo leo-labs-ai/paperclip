@@ -16,29 +16,27 @@ function resolveStdoutParser(source: StdoutLineParser | TranscriptParserSource) 
   return { parseLine: source.parseStdoutLine, reset: null as (() => void) | null };
 }
 
-type TextBlockEntries = Map<string, Extract<TranscriptEntry, { kind: "assistant" | "thinking" }>>;
-
-function appendTranscriptEntry(entries: TranscriptEntry[], textBlocks: TextBlockEntries, entry: TranscriptEntry) {
+export function appendTranscriptEntry(entries: TranscriptEntry[], entry: TranscriptEntry) {
   if ((entry.kind === "thinking" || entry.kind === "assistant") && entry.delta) {
-    if (entry.textBlock) {
-      const key = entry.kind + ":" + entry.textBlock.id;
-      const block = textBlocks.get(key);
-      if (block) {
-        block.text = entry.textBlock.replace ? entry.text : block.text + entry.text;
-        block.ts = entry.ts;
-        return;
-      }
-      textBlocks.set(key, entry);
-    } else {
-      const last = entries[entries.length - 1];
-      if (last?.kind === entry.kind && last.delta && !last.textBlock && last.channel === entry.channel) {
-        last.text += entry.text;
-        last.ts = entry.ts;
-        return;
-      }
+    const last = entries[entries.length - 1];
+    if (
+      last &&
+      last.kind === entry.kind &&
+      last.delta &&
+      last.channel === entry.channel
+    ) {
+      last.text += entry.text;
+      last.ts = entry.ts;
+      return;
     }
   }
   entries.push(entry);
+}
+
+export function appendTranscriptEntries(entries: TranscriptEntry[], incoming: TranscriptEntry[]) {
+  for (const entry of incoming) {
+    appendTranscriptEntry(entries, entry);
+  }
 }
 
 function truncateTranscriptLine(line: string, maxLength = 160) {
@@ -83,22 +81,21 @@ function createTranscriptParseErrorEntry(
 
 function appendParsedTranscriptLine(args: {
   entries: TranscriptEntry[];
-  textBlocks: TextBlockEntries;
   line: string;
   ts: string;
   parseLine: (line: string, ts: string) => TranscriptEntry[];
   reset: (() => void) | null;
   redactionOptions: RedactionOptions;
 }) {
-  const { entries, textBlocks, line, ts, parseLine, reset, redactionOptions } = args;
+  const { entries, line, ts, parseLine, reset, redactionOptions } = args;
   try {
-    for (const entry of parseLine(line, ts)) {
-      appendTranscriptEntry(entries, textBlocks, redactTranscriptEntryPaths(entry, redactionOptions));
-    }
+    appendTranscriptEntries(
+      entries,
+      parseLine(line, ts).map((entry) => redactTranscriptEntryPaths(entry, redactionOptions)),
+    );
   } catch (error) {
     reset?.();
-    textBlocks.clear();
-    entries.push(createTranscriptParseErrorEntry(line, ts, error, redactionOptions));
+    appendTranscriptEntry(entries, createTranscriptParseErrorEntry(line, ts, error, redactionOptions));
   }
 }
 
@@ -108,7 +105,6 @@ export function buildTranscript(
   opts?: TranscriptBuildOptions,
 ): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
-  const textBlocks: TextBlockEntries = new Map();
   let stdoutBuffer = "";
   const redactionOptions = { enabled: opts?.censorUsernameInLogs ?? false };
   const { parseLine, reset } = resolveStdoutParser(parserSource);
@@ -131,7 +127,6 @@ export function buildTranscript(
       if (!trimmed) continue;
       appendParsedTranscriptLine({
         entries,
-        textBlocks,
         line: trimmed,
         ts: chunk.ts,
         parseLine,
@@ -146,7 +141,6 @@ export function buildTranscript(
     const ts = chunks.length > 0 ? chunks[chunks.length - 1]!.ts : new Date().toISOString();
     appendParsedTranscriptLine({
       entries,
-      textBlocks,
       line: trailing,
       ts,
       parseLine,

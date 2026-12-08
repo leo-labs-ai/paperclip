@@ -348,37 +348,30 @@ describe("replay through Paperclip parsers", () => {
     expect(render(filterTranscript(raw, "compact"))).toEqual(render(raw));
   });
 
-  it("renders streamed and fallback text once, and settles each tool once", () => {
+  it("renders one result per tool when Pi also includes it in the turn summary", () => {
     const { parseLine } = createPiStdoutParser();
-    const lines = buildTranscript().filter((line) => {
-      const event = JSON.parse(line);
-      // Older or incomplete logs can lack the individual completion event.
-      return event.assistantMessageEvent?.type !== "text_end";
-    });
-    const entries = lines.flatMap((line) => parseLine(line, "2026-07-24T00:00:00Z"));
+    const entries = raw.flatMap((line) => parseLine(line, "2026-07-24T00:00:00Z"));
 
-    expect(entries.flatMap((entry) => entry.kind === "assistant" ? [entry.text] : []).join("")).toBe("Hello world!");
-    expect(entries.flatMap((entry) => entry.kind === "thinking" ? [entry.text] : []).join("")).toBe(
-      "I should inspect the workspace.The directory contains two files.",
-    );
+    expect(entries.filter((entry) => entry.kind === "tool_call")).toHaveLength(1);
     expect(entries.filter((entry) => entry.kind === "tool_result")).toEqual([
       expect.objectContaining({ toolUseId: "tc-1", content: "file1\nfile2" }),
     ]);
     expect(entries.filter((entry) => entry.kind === "result")).toHaveLength(1);
   });
 
-  it("uses turn snapshots when message and tool lifecycle entries are missing", () => {
-    const { parseLine } = createPiStdoutParser();
+  it("uses turn tool results when execution events are missing, without sharing state between runs", () => {
     const ts = "2026-07-24T00:00:00Z";
-    const turn = {
+    const line = JSON.stringify({
       type: "turn_end",
       message: { role: "assistant", content: [{ type: "text", text: "Snapshot reply" }] },
-      toolResults: [{ toolCallId: "tc-1", toolName: "bash", content: "output", isError: false }],
-    };
-    expect(parseLine(JSON.stringify(turn), ts)).toEqual([
-      expect.objectContaining({ kind: "assistant", ts, text: "Snapshot reply", delta: true }),
-      { kind: "tool_result", ts, toolUseId: "tc-1", toolName: "bash", content: "output", isError: false },
-    ]);
+      toolResults: [{ toolCallId: "tc-1", toolName: "bash", content: "output", isError: true }],
+    });
+    const first = createPiStdoutParser();
+    const second = createPiStdoutParser();
+    const expected = { kind: "tool_result", ts, toolUseId: "tc-1", toolName: "bash", content: "output", isError: true };
+    expect(first.parseLine(line, ts)).toContainEqual(expected);
+    expect(first.parseLine(line, ts)).not.toContainEqual(expected);
+    expect(second.parseLine(line, ts)).toContainEqual(expected);
   });
 
   it("Paperclip progress events stay out of the UI transcript", () => {
