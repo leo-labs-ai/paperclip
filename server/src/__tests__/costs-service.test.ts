@@ -792,7 +792,8 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       finishedAt: new Date(),
     });
 
-    const event = await costs.createEvent(companyId, {
+    const receipt = {
+      idempotencyKey: "unpriced-usage",
       heartbeatRunId: runId,
       agentId,
       provider: "openai",
@@ -805,7 +806,10 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       outputTokens: 32_644,
       costCents: 0,
       occurredAt: new Date(),
-    });
+    } as const;
+    const event = await costs.createEvent(companyId, receipt);
+    expect(event.costCents).toBe(0);
+    await expect(costs.createEvent(companyId, receipt)).resolves.toMatchObject({ id: event.id, costCents: 0 });
 
     expect(event.costStatus).toBe("unpriced");
     expect(event.inputTokens).toBe(2_732_577);
@@ -813,6 +817,14 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const [usage] = await costs.byAgent(companyId);
     expect(usage).toMatchObject({ agentId, costCents: 0, inputTokens: 2_732_577,
       cachedInputTokens: 2_632_998, outputTokens: 32_644 });
+
+    // Simulate a historical keyed receipt with the old fallback valuation in its hash.
+    const historicalReceipt = { ...receipt, idempotencyKey: "historically-estimated-usage" };
+    const historical = await costs.createEvent(companyId, { ...historicalReceipt, costCents: 638 });
+    await expect(costs.createEvent(companyId, historicalReceipt)).resolves.toMatchObject({ id: historical.id });
+    await expect(costs.createEvent(companyId, { ...historicalReceipt, outputTokens: 32_645 }))
+      .rejects.toMatchObject({ status: 409 });
+    expect((await costs.summary(companyId)).eventCount).toBe(2);
   });
 
   it("marks metered usage with no known price as unpriced in the agent, model and project reports", async () => {

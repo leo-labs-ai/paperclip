@@ -68,6 +68,20 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
   const { cachedTokensIncludedInInput, ...receiptData } = data;
   const parsed = ((data.usageKind === "decision" || data.usageKind === "fast_response" || data.usageKind === "prompt_injection" || data.usageKind === "responsibility_summary") ? createServiceCostEventSchema : createCostEventSchema).safeParse({ ...receiptData, occurredAt: data.occurredAt.toISOString() });
   if (!parsed.success) throw unprocessable("Invalid cost receipt", parsed.error.flatten());
+  const reportedCost = normalizeCents(parsed.data.costCents);
+  const fallbackCost = Number(parsed.data.costCents) > 0
+    ? reportedCost
+    : normalizeCents(resolveCostEventCostCents({
+      costCents: Number(parsed.data.costCents),
+      billingType: parsed.data.billingType,
+      provider: parsed.data.provider,
+      model: parsed.data.model,
+      inputTokens: parsed.data.inputTokens,
+      cachedInputTokens: parsed.data.cachedInputTokens,
+      cacheCreationInputTokens: parsed.data.cacheCreationInputTokens,
+      outputTokens: parsed.data.outputTokens,
+      cachedTokensIncludedInInput,
+    }));
   const values = {
     ...parsed.data,
     issueId: parsed.data.issueId ?? null,
@@ -76,34 +90,28 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
     heartbeatRunId: parsed.data.heartbeatRunId ?? null,
     billingCode: parsed.data.billingCode ?? null,
     idempotencyKey: parsed.data.idempotencyKey ?? null,
-    costCents: Number(parsed.data.costCents) > 0
-      ? normalizeCents(parsed.data.costCents)
-      : normalizeCents(resolveCostEventCostCents({
-          costCents: Number(parsed.data.costCents),
-          billingType: parsed.data.billingType,
-          provider: parsed.data.provider,
-          model: parsed.data.model,
-          inputTokens: parsed.data.inputTokens,
-          cachedInputTokens: parsed.data.cachedInputTokens,
-          cacheCreationInputTokens: parsed.data.cacheCreationInputTokens,
-          outputTokens: parsed.data.outputTokens,
-          cachedTokensIncludedInInput,
-        })),
+    costCents: parsed.data.costStatus === "unpriced" ? reportedCost : fallbackCost,
     occurredAt: new Date(parsed.data.occurredAt),
   };
   const receiptHash = receiptFingerprint(values);
-  // Older receipts hashed the numeric API value. Retain replay compatibility
-  // only when the decimal value survives that representation exactly.
-  let legacyHash: string | null = null;
-  try {
-    if (normalizeCents(Number(values.costCents)) === values.costCents) legacyHash = receiptFingerprint({ ...values, costCents: Number(values.costCents) });
-  } catch { /* The legacy number may round beyond the decimal storage limit. */ }
+  const replayHashes = new Set([receiptHash]);
   if (values.idempotencyKey) {
+    // Older receipts could store an estimate even when marked unpriced.
+    // Accept exact replays of those receipts without repricing stored rows.
+    for (const costCents of new Set([values.costCents, fallbackCost])) {
+      if (costCents !== values.costCents) replayHashes.add(receiptFingerprint({ ...values, costCents }));
+      // Older hashes could also encode a number rather than an exact decimal.
+      try {
+        if (normalizeCents(Number(costCents)) === costCents) {
+          replayHashes.add(receiptFingerprint({ ...values, costCents: Number(costCents) }));
+        }
+      } catch { /* The legacy number may round beyond the decimal storage limit. */ }
+    }
     const [existing] = await db.select().from(costEvents).where(and(
       eq(costEvents.companyId, companyId), eq(costEvents.idempotencyKey, values.idempotencyKey),
     ));
     if (existing) {
-      if (existing.receiptHash !== receiptHash && existing.receiptHash !== legacyHash) throw conflict("Idempotency key already used for a different cost receipt");
+      if (!existing.receiptHash || !replayHashes.has(existing.receiptHash)) throw conflict("Idempotency key already used for a different cost receipt");
       const [exact] = await db.select({ costCents: sql<string>`${costEvents.costCents}::text` }).from(costEvents).where(eq(costEvents.id, existing.id));
       return { ...existing, costCentsExact: normalizeCents(exact.costCents) };
     }
@@ -137,7 +145,7 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
     const [winner] = values.idempotencyKey ? await db.select().from(costEvents).where(and(
       eq(costEvents.companyId, companyId), eq(costEvents.idempotencyKey, values.idempotencyKey))) : [];
     if (!winner) throw Object.assign(new Error("Concurrent cost receipt requires a fresh snapshot"), { code: "40001" });
-    if (winner.receiptHash !== receiptHash && winner.receiptHash !== legacyHash)
+    if (!winner.receiptHash || !replayHashes.has(winner.receiptHash))
       throw conflict("Idempotency key already used for a different cost receipt");
     const [exact] = await db.select({ costCents: sql<string>`${costEvents.costCents}::text` }).from(costEvents).where(eq(costEvents.id, winner.id));
     return { ...winner, costCentsExact: normalizeCents(exact.costCents) };
