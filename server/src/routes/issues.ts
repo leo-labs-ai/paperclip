@@ -8730,7 +8730,7 @@ export function issueRoutes(
           }),
           loadContext: (ids, projection) => timing.time(projection === "index" ? "parents" : "failure_context", () => readCompact({
             readCondition, issueIds: ids, listProjection: projection, limit: 100, includeRoutineExecutions: true,
-          }, projection)),
+          }, projection, projection === "index" ? { rows: "inbox_parent_context" } : undefined)),
           sourceError: (error, source) => {
             logger.warn({ err: error, companyId, source }, "inbox source read failed");
             return {
