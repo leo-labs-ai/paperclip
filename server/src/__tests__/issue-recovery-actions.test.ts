@@ -189,6 +189,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   }, 30_000);
 
   afterEach(async () => {
+    // Issue updates enqueue wakeups after committing, even when a fixture already owns the run.
+    await heartbeatService(db).drainActiveRunExecutions();
     await db.delete(caseHandoffs);
     await db.delete(cases);
     await db.delete(documentRevisions);
