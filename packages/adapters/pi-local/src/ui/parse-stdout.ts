@@ -36,14 +36,18 @@ function extractTextContent(content: string | Array<{ type: string; text?: strin
   return { text, thinking };
 }
 
+type PiTextBlock = { id: string; text: string };
+
 type PiTranscriptState = {
-  textBlocks: Map<string, string>;
+  textBlocks: Map<string, PiTextBlock>;
+  messageNumber: number;
+  turnEnded: boolean;
   pendingTools: Map<string, string>;
   finishedTools: Set<string>;
 };
 
 function createState(): PiTranscriptState {
-  return { textBlocks: new Map(), pendingTools: new Map(), finishedTools: new Set() };
+  return { textBlocks: new Map(), messageNumber: 0, turnEnded: false, pendingTools: new Map(), finishedTools: new Set() };
 }
 
 export function createPiStdoutParser() {
@@ -54,20 +58,45 @@ export function createPiStdoutParser() {
   };
 }
 
-// Pi repeats streamed blocks at message, turn, and agent boundaries. Snapshots
-// also supply text that was never streamed (or whose final delta was omitted).
+function startAssistantMessage(state: PiTranscriptState) {
+  state.textBlocks.clear();
+  state.messageNumber += 1;
+  state.turnEnded = false;
+}
+
+function resolveTextBlock(
+  state: PiTranscriptState,
+  index: number | "legacy",
+  kind: "assistant" | "thinking",
+): PiTextBlock {
+  const key = kind + ":" + index;
+  const existing = state.textBlocks.get(key);
+  if (existing) return existing;
+
+  // Old deltas had no index. Give that stream to the first matching block only.
+  const legacyKey = kind + ":legacy";
+  const legacy = state.textBlocks.get(legacyKey);
+  const block = legacy ?? { id: state.messageNumber + ":" + key, text: "" };
+  state.textBlocks.delete(legacyKey);
+  state.textBlocks.set(key, block);
+  return block;
+}
+
+// Pi's completed snapshots replace the stream if a delta was lost or corrected.
 function appendSnapshot(
   state: PiTranscriptState,
-  index: number | string,
+  index: number | "legacy",
   kind: "assistant" | "thinking",
-  fullText: string,
+  fullText: unknown,
   ts: string,
 ): TranscriptEntry[] {
-  const key = kind + ":" + index;
-  const seen = state.textBlocks.get(key) ?? state.textBlocks.get(kind + ":legacy") ?? "";
-  if (!fullText.startsWith(seen) || fullText === seen) return [];
-  state.textBlocks.set(key, fullText);
-  return [{ kind, ts, text: fullText.slice(seen.length), delta: true }];
+  if (typeof fullText !== "string") return [];
+  const block = resolveTextBlock(state, index, kind);
+  if (fullText === block.text) return [];
+  const replacesText = !fullText.startsWith(block.text);
+  const text = replacesText ? fullText : fullText.slice(block.text.length);
+  block.text = fullText;
+  return [{ kind, ts, text, delta: true, textBlock: { id: block.id, ...(replacesText ? { replace: true } : {}) } }];
 }
 
 function assistantSnapshot(state: PiTranscriptState, message: Record<string, unknown>, ts: string): TranscriptEntry[] {
@@ -76,8 +105,8 @@ function assistantSnapshot(state: PiTranscriptState, message: Record<string, unk
   if (!Array.isArray(message.content)) return [];
   return message.content.flatMap((part, index) => {
     const block = asRecord(part);
-    if (block?.type === "text") return appendSnapshot(state, index, "assistant", asString(block.text), ts);
-    if (block?.type === "thinking") return appendSnapshot(state, index, "thinking", asString(block.thinking), ts);
+    if (block?.type === "text") return appendSnapshot(state, index, "assistant", block.text, ts);
+    if (block?.type === "thinking") return appendSnapshot(state, index, "thinking", block.thinking, ts);
     return [];
   });
 }
@@ -161,7 +190,7 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
 
   // Turn lifecycle
   if (type === "turn_start") {
-    state.textBlocks.clear();
+    startAssistantMessage(state);
     state.pendingTools.clear();
     state.finishedTools.clear();
     return [];
@@ -171,7 +200,9 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
     const message = asRecord(parsed.message);
     const toolResults = parsed.toolResults as Array<Record<string, unknown>> | undefined;
     
+    if (state.turnEnded) startAssistantMessage(state);
     const entries = message ? assistantSnapshot(state, message, ts) : [];
+    state.turnEnded = true;
 
     // Process tool results - match with pending tool calls
     if (toolResults) {
@@ -214,7 +245,7 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
   }
 
   if (type === "message_start") {
-    if (asRecord(parsed.message)?.role === "assistant") state.textBlocks.clear();
+    if (asRecord(parsed.message)?.role === "assistant") startAssistantMessage(state);
     return [];
   }
 
@@ -225,17 +256,20 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
     if (!/^(thinking|text)_(delta|end)$/.test(eventType)) return [];
     const kind = eventType.startsWith("thinking_") ? "thinking" : "assistant";
     const index = typeof update.contentIndex === "number" ? update.contentIndex : "legacy";
-    if (eventType.endsWith("_end")) return appendSnapshot(state, index, kind, asString(update.content), ts);
+    if (state.turnEnded) startAssistantMessage(state);
+    if (eventType.endsWith("_end")) return appendSnapshot(state, index, kind, update.content, ts);
     const text = asString(update.delta);
     if (!text) return [];
-    const key = kind + ":" + index;
-    state.textBlocks.set(key, (state.textBlocks.get(key) ?? "") + text);
-    return [{ kind, ts, text, delta: true }];
+    const block = resolveTextBlock(state, index, kind);
+    block.text += text;
+    return [{ kind, ts, text, delta: true, textBlock: { id: block.id } }];
   }
 
   if (type === "message_end") {
     const message = asRecord(parsed.message);
-    return message ? assistantSnapshot(state, message, ts) : [];
+    if (message?.role !== "assistant") return [];
+    if (state.turnEnded) startAssistantMessage(state);
+    return assistantSnapshot(state, message, ts);
   }
 
   // Tool execution

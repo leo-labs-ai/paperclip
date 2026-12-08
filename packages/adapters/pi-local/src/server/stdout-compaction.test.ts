@@ -376,7 +376,7 @@ describe("replay through Paperclip parsers", () => {
       toolResults: [{ toolCallId: "tc-1", toolName: "bash", content: "output", isError: false }],
     };
     expect(parseLine(JSON.stringify(turn), ts)).toEqual([
-      { kind: "assistant", ts, text: "Snapshot reply", delta: true },
+      expect.objectContaining({ kind: "assistant", ts, text: "Snapshot reply", delta: true }),
       { kind: "tool_result", ts, toolUseId: "tc-1", toolName: "bash", content: "output", isError: false },
     ]);
   });
