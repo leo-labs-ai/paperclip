@@ -56,6 +56,7 @@ type TranscriptToolBlock = {
   actionRequestId?: string;
   input: unknown;
   result?: string;
+  resultOnly?: true;
   status: "running" | "completed" | "error";
 };
 
@@ -544,6 +545,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
           toolUseId: entry.toolUseId,
           input: null,
           result: entry.content,
+          resultOnly: true,
           status: entry.isError ? "error" : "completed",
         });
       }
@@ -889,16 +891,19 @@ function ToolDecisionDetails({ decision, compact }: { decision: ToolRunDecision 
   );
 }
 
-function TranscriptToolRow({ item, density, decision }: {
+function TranscriptToolRow({ item, density, decision, streaming }: {
   item: TranscriptToolBlock;
   density: TranscriptDensity;
   decision: ToolRunDecision | null;
+  streaming: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const detailId = useId();
   const name = item.command ? "Command" : item.name;
   const codeMode = isCodeModeTool(item.name);
-  const status = item.status === "error" ? "Failed" : item.status === "running" ? "Running" : "Completed";
+  const status = item.status === "error" ? "Failed"
+    : item.status === "completed" ? "Completed"
+    : streaming ? "Running" : "No result recorded";
   const target = item.input != null && !codeMode
     ? summarizeToolInput(item.name, item.input, density)
     : null;
@@ -937,10 +942,11 @@ function TranscriptToolRow({ item, density, decision }: {
   );
 }
 
-function TranscriptToolGroup({ block, density, toolDecisionMaps }: {
+function TranscriptToolGroup({ block, density, toolDecisionMaps, streaming }: {
   block: Extract<TranscriptBlock, { type: "command_group" | "tool_group" }>;
   density: TranscriptDensity;
   toolDecisionMaps: ToolDecisionMaps;
+  streaming: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const historyId = useId();
@@ -950,10 +956,14 @@ function TranscriptToolGroup({ block, density, toolDecisionMaps }: {
     ?? decisions.find(Boolean)
     ?? null;
   const failed = block.items.filter((item) => item.status === "error").length;
-  const running = block.items.filter((item) => item.status === "running").length;
-  const codeMode = block.items.filter((item) => isCodeModeTool(item.name)).length;
+  const running = streaming ? block.items.filter((item) => item.status === "running").length : 0;
+  const codeMode = block.items.some((item) => isCodeModeTool(item.name));
+  const results = block.items.filter((item) => item.resultOnly).length;
+  const calls = block.items.length - results;
   const noun = block.type === "command_group" ? "command" : "tool call";
-  const title = block.items.length + " " + noun + (block.items.length === 1 ? "" : "s");
+  const callLabel = calls ? `${calls} ${noun}${calls === 1 ? "" : "s"}` : null;
+  const resultLabel = results ? `${results} unlinked result${results === 1 ? "" : "s"}` : null;
+  const title = [callLabel, codeMode ? "Code Mode" : null, resultLabel].filter(Boolean).join(" · ");
 
   return (
     <div className="min-w-0">
@@ -965,7 +975,7 @@ function TranscriptToolGroup({ block, density, toolDecisionMaps }: {
         className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm px-2 text-left text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <Layers3 className="size-3.5 shrink-0" aria-hidden="true" />
-        <span className="min-w-0 flex-1">{codeMode ? title + " · Code Mode" : title}</span>
+        <span className="min-w-0 flex-1">{title}</span>
         <ToolDecisionBadge decision={highlightedDecision} />
         {running ? <span className="shrink-0">{running} running</span> : null}
         {failed ? <span className="shrink-0 text-destructive">{failed} failed</span> : null}
@@ -975,7 +985,7 @@ function TranscriptToolGroup({ block, density, toolDecisionMaps }: {
       {open && (
         <ol id={historyId} className="space-y-1 pl-5" aria-label="Tool calls">
           {block.items.map((item, index) => (
-            <TranscriptToolRow key={`${item.toolUseId ?? item.ts}:${index}`} item={item} density={density} decision={decisions[index] ?? null} />
+            <TranscriptToolRow key={`${item.toolUseId ?? item.ts}:${index}`} item={item} density={density} decision={decisions[index] ?? null} streaming={streaming} />
           ))}
         </ol>
       )}
@@ -1458,7 +1468,7 @@ export function RunTranscriptView({
             />
           )}
           {(block.type === "tool_group" || block.type === "command_group") && (
-            <TranscriptToolGroup block={block} density={density} toolDecisionMaps={toolDecisionMaps} />
+            <TranscriptToolGroup block={block} density={density} toolDecisionMaps={toolDecisionMaps} streaming={streaming} />
           )}
           {block.type === "diff_group" && <TranscriptDiffGroup block={block} density={density} />}
           {block.type === "stderr_group" && <TranscriptStderrGroup block={block} density={density} />}

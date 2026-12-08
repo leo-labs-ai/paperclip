@@ -532,7 +532,6 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
           toolDecisions={toolDecisionLookup.data?.decisions ?? []}
           mode={transcriptMode}
           streaming={isLive}
-          collapseStdout
           limit={isLive ? LIVE_TRANSCRIPT_RENDER_LIMIT : undefined}
           emptyMessage={run.logRef ? "Waiting for transcript..." : "No persisted transcript for this run."}
         />

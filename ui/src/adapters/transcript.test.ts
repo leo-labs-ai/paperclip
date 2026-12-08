@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { buildTranscript, type RunLogChunk } from "./transcript";
 import { grokLocalUIAdapter } from "./grok-local";
 import { kimiLocalUIAdapter } from "./kimi-local";
-import { piLocalUIAdapter } from "./pi-local";
 import type { UIAdapterModule } from "./types";
 
 describe("buildTranscript", () => {
@@ -29,33 +28,6 @@ describe("buildTranscript", () => {
     expect(entries).toEqual([
       { kind: "stdout", ts, text: "opened /Users/d****/project" },
       { kind: "stderr", ts, text: "stderr /Users/d****/project" },
-    ]);
-  });
-
-  it("preserves the result of an interrupted anonymous Pi tool batch without guessing its call", () => {
-    const tool = { toolCallId: "", toolName: "read" };
-    const first = "missing /Users/dotta/project";
-    const log = (event: object): RunLogChunk => ({ ts, stream: "stdout", chunk: JSON.stringify(event) + "\n" });
-    const partial = [
-      log({ type: "tool_execution_start", ...tool, args: { path: "first" } }),
-      log({ type: "tool_execution_start", ...tool, args: { path: "second" } }),
-      log({ type: "tool_execution_end", ...tool, result: first, isError: true }),
-    ];
-    const options = { censorUsernameInLogs: true };
-    const entries = buildTranscript(partial, piLocalUIAdapter, options);
-    const callIds = entries.flatMap((entry) => entry.kind === "tool_call" ? [entry.toolUseId] : []);
-    const results = entries.filter((entry) => entry.kind === "tool_result");
-    expect(results).toHaveLength(1);
-    expect(results[0]).toMatchObject({ content: "missing /Users/d****/project", isError: true });
-    expect(callIds).not.toContain(results[0]?.toolUseId);
-
-    const complete = buildTranscript([...partial, log({ type: "turn_end", toolResults: [
-      { ...tool, content: first, isError: true },
-      { ...tool, content: "found" },
-    ] })], piLocalUIAdapter, options);
-    expect(complete.filter((entry) => entry.kind === "tool_result")).toEqual([
-      expect.objectContaining({ toolUseId: callIds[0], isError: true }),
-      expect.objectContaining({ toolUseId: callIds[1], isError: false }),
     ]);
   });
 

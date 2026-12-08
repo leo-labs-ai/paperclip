@@ -7,13 +7,13 @@ type RedactionOptions = { enabled: boolean };
 
 function resolveStdoutParser(source: StdoutLineParser | TranscriptParserSource) {
   if (typeof source === "function") {
-    return { parseLine: source, reset: null as (() => void) | null, pendingEntries: undefined };
+    return { parseLine: source, reset: null as (() => void) | null };
   }
   if (source.createStdoutParser) {
     const parser = source.createStdoutParser();
-    return { parseLine: parser.parseLine, reset: parser.reset, pendingEntries: parser.pendingEntries };
+    return { parseLine: parser.parseLine, reset: parser.reset };
   }
-  return { parseLine: source.parseStdoutLine, reset: null as (() => void) | null, pendingEntries: undefined };
+  return { parseLine: source.parseStdoutLine, reset: null as (() => void) | null };
 }
 
 export function appendTranscriptEntry(entries: TranscriptEntry[], entry: TranscriptEntry) {
@@ -107,7 +107,7 @@ export function buildTranscript(
   const entries: TranscriptEntry[] = [];
   let stdoutBuffer = "";
   const redactionOptions = { enabled: opts?.censorUsernameInLogs ?? false };
-  const { parseLine, pendingEntries, reset } = resolveStdoutParser(parserSource);
+  const { parseLine, reset } = resolveStdoutParser(parserSource);
 
   for (const chunk of chunks) {
     if (chunk.stream === "stderr") {
@@ -149,9 +149,6 @@ export function buildTranscript(
     });
   }
 
-  if (pendingEntries) {
-    appendTranscriptEntries(entries, pendingEntries().map((entry) => redactTranscriptEntryPaths(entry, redactionOptions)));
-  }
   reset?.();
 
   return entries;

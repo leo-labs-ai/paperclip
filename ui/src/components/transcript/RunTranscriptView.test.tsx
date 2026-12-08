@@ -144,6 +144,7 @@ describe("RunTranscriptView", () => {
       { kind: "tool_call", ts, toolUseId: "script-1", name: "mcp__codemode__execute", input: { code: "batched-work" } },
       { kind: "tool_result", ts, toolUseId: "cmd-1", content: "command failure details", isError: true },
       { kind: "tool_result", ts, toolUseId: "script-1", content: "batched result", isError: false },
+      { kind: "tool_result", ts, toolUseId: "orphan", toolName: "read", content: "unlinked output", isError: false },
       { kind: "assistant", ts, text: "Here is the reply." },
     ];
     expect(normalizeTranscript(entries, false).map((block) => block.type)).toEqual(["tool_group", "message"]);
@@ -154,13 +155,16 @@ describe("RunTranscriptView", () => {
       const group = host.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
       expect(group.getAttribute("aria-expanded")).toBe("false");
       expect(group.textContent).toContain("3 tool calls · Code Mode");
+      expect(group.textContent).toContain("1 unlinked result");
       expect(group.textContent).toContain("1 failed");
+      expect(group.textContent).not.toContain("running");
       expect(host.textContent).toContain("Here is the reply.");
       expect(host.textContent).not.toContain("command failure details");
       expect(host.textContent).not.toContain("batched-work");
 
       act(() => group.click());
       expect(group.getAttribute("aria-expanded")).toBe("true");
+      expect(host.textContent).toContain("No result recorded");
       const script = [...host.querySelectorAll<HTMLButtonElement>("ol button")]
         .find((button) => button.textContent?.includes("Code Mode"))!;
       expect(script.getAttribute("aria-expanded")).toBe("false");
