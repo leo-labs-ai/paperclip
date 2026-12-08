@@ -131,47 +131,47 @@ describe("RunTranscriptView", () => {
 
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toMatchObject({
-      type: "command_group",
+      type: "tool_group",
       items: [{ result: "file-a\nfile-b", status: "running" }],
     });
   });
 
-  it("starts mixed tool batches collapsed with failures and Code Mode visible in the summary", () => {
+  it("discloses adjacent tools together and keeps Code Mode and errors visible when closed", () => {
     const ts = "2026-03-12T00:00:00.000Z";
     const entries: TranscriptEntry[] = [
-      { kind: "tool_call", ts, name: "bash", input: { command: "anonymous-command" } },
-      { kind: "tool_call", ts, toolUseId: "read-1", name: "read", input: { path: "README.md" } },
-      { kind: "tool_call", ts, toolUseId: "cmd-1", name: "bash", input: { command: "run-checks" } },
-      { kind: "tool_call", ts, toolUseId: "script-1", name: "mcp__codemode__execute", input: { code: "batched-work" } },
-      { kind: "tool_result", ts, toolUseId: "cmd-1", content: "command failure details", isError: true },
-      { kind: "tool_result", ts, toolUseId: "script-1", content: "batched result", isError: false },
-      { kind: "tool_result", ts, toolUseId: "orphan", toolName: "read", content: "unlinked output", isError: false },
+      { kind: "tool_call", ts, toolUseId: "read", name: "read", input: { path: "README.md" } },
+      { kind: "tool_call", ts, toolUseId: "cmd", name: "bash", input: { command: "run-checks" } },
+      { kind: "tool_call", ts, toolUseId: "shell", name: "shell", input: { command: "run-lint" } },
+      { kind: "tool_call", ts, toolUseId: "script", name: "mcp__codemode__execute", input: { code: "batched-work" } },
+      { kind: "tool_result", ts, toolUseId: "script", content: "batched result", isError: false },
+      { kind: "tool_result", ts, toolUseId: "cmd", content: "command failure details", isError: true },
+      { kind: "tool_result", ts, toolUseId: "shell", content: "lint passed", isError: false },
       { kind: "assistant", ts, text: "Here is the reply." },
     ];
-    expect(normalizeTranscript(entries, false).map((block) => block.type)).toEqual(["tool_group", "message"]);
     const host = document.createElement("div");
     const root = createRoot(host);
     try {
       act(() => root.render(<ThemeProvider><RunTranscriptView entries={entries} /></ThemeProvider>));
-      const group = host.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      const groups = host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]");
+      expect(groups).toHaveLength(1);
+      const [group] = groups;
       expect(group.getAttribute("aria-expanded")).toBe("false");
-      expect(group.textContent).toContain("4 tool calls · Code Mode");
-      expect(group.textContent).toContain("1 unlinked result");
-      expect(group.textContent).toContain("1 failed");
-      expect(group.textContent).not.toContain("running");
+      expect(group.textContent).toBe("4 tool entries · Code Mode · 1 failed");
       expect(host.textContent).toContain("Here is the reply.");
       expect(host.textContent).not.toContain("command failure details");
       expect(host.textContent).not.toContain("batched-work");
 
       act(() => group.click());
       expect(group.getAttribute("aria-expanded")).toBe("true");
-      expect(host.textContent).toContain("No result recorded");
-      const script = [...host.querySelectorAll<HTMLButtonElement>("ol button")]
-        .find((button) => button.textContent?.includes("Code Mode"))!;
-      expect(script.getAttribute("aria-expanded")).toBe("false");
-      act(() => script.click());
+      expect(host.textContent).toContain("command failure details");
       expect(host.textContent).toContain("batched-work");
       expect(host.textContent).toContain("batched result");
+      const [checkInput, checkResult, lintInput, lintResult] = Array.from(host.querySelectorAll("pre"))
+        .slice(1, 5).map((node) => node.textContent);
+      expect(checkInput).toContain("run-checks");
+      expect(checkResult).toBe("command failure details");
+      expect(lintInput).toContain("run-lint");
+      expect(lintResult).toBe("lint passed");
       act(() => group.click());
       expect(host.textContent).not.toContain("batched result");
     } finally {
@@ -337,6 +337,7 @@ describe("RunTranscriptView", () => {
       <ThemeProvider>
         <RunTranscriptView
           density="compact"
+          streaming
           entries={[
             {
               kind: "tool_call",
@@ -366,7 +367,8 @@ describe("RunTranscriptView", () => {
     );
 
     expect(html).toContain("Needs approval");
-    expect(html).toContain("1 denied");
+    expect(html).toContain("Denied");
+    expect(html).not.toMatch(/\d+ running/);
     expect(html).toContain(`Action request ${actionRequestId.slice(0, 8)}`);
   });
 

@@ -10,7 +10,6 @@ import {
   ChevronRight,
   CircleAlert,
   GitCompare,
-  Layers3,
   TerminalSquare,
   User,
 } from "lucide-react";
@@ -20,7 +19,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 /** Family glyph for a tool block/row; the taxonomy falls back to Wrench. */
 function ToolFamilyIcon({ name, className }: { name: string; className?: string }) {
   const Icon = toolTaxonomy(name).icon;
-  return <Icon className={className} aria-hidden="true" />;
+  return <Icon className={className} />;
 }
 
 export type TranscriptMode = "nice" | "raw";
@@ -45,21 +44,6 @@ interface RunTranscriptViewProps {
   externalReferences?: MarkdownExternalReferenceMap;
 }
 
-type TranscriptToolBlock = {
-  type: "tool";
-  ts: string;
-  endTs?: string;
-  name: string;
-  command: boolean;
-  toolUseId?: string;
-  invocationId?: string;
-  actionRequestId?: string;
-  input: unknown;
-  result?: string;
-  resultOnly?: true;
-  status: "running" | "completed" | "error";
-};
-
 type TranscriptBlock =
   | {
       type: "message";
@@ -80,7 +64,19 @@ type TranscriptBlock =
       text: string;
       streaming: boolean;
     }
-  | TranscriptToolBlock
+  | {
+      type: "tool";
+      ts: string;
+      endTs?: string;
+      name: string;
+      toolUseId?: string;
+      invocationId?: string;
+      actionRequestId?: string;
+      input: unknown;
+      result?: string;
+      isError?: boolean;
+      status: "running" | "completed" | "error";
+    }
   | {
       type: "activity";
       ts: string;
@@ -89,7 +85,23 @@ type TranscriptBlock =
       name: string;
       status: "running" | "completed";
     }
-  | { type: "command_group" | "tool_group"; ts: string; endTs?: string; items: TranscriptToolBlock[] }
+  | {
+      type: "tool_group";
+      ts: string;
+      endTs?: string;
+      items: Array<{
+        ts: string;
+        endTs?: string;
+        name: string;
+        toolUseId?: string;
+        invocationId?: string;
+        actionRequestId?: string;
+        input: unknown;
+        result?: string;
+        isError?: boolean;
+        status: "running" | "completed" | "error";
+      }>;
+    }
   | {
       type: "stderr_group";
       ts: string;
@@ -269,9 +281,36 @@ function summarizeToolInput(name: string, input: unknown, density: TranscriptDen
   return truncate(`${keys.length} fields: ${keys.slice(0, 3).join(", ")}`, compactMax);
 }
 
+function parseStructuredToolResult(result: string | undefined) {
+  if (!result) return null;
+  const lines = result.split(/\r?\n/);
+  const metadata = new Map<string, string>();
+  let bodyStartIndex = lines.findIndex((line) => line.trim() === "");
+  if (bodyStartIndex === -1) bodyStartIndex = lines.length;
+
+  for (let index = 0; index < bodyStartIndex; index += 1) {
+    const match = lines[index]?.match(/^([a-z_]+):\s*(.+)$/i);
+    if (match) {
+      metadata.set(match[1].toLowerCase(), compactWhitespace(match[2]));
+    }
+  }
+
+  const body = lines.slice(Math.min(bodyStartIndex + 1, lines.length))
+    .map((line) => compactWhitespace(line))
+    .filter(Boolean)
+    .join("\n");
+
+  return {
+    command: metadata.get("command") ?? null,
+    status: metadata.get("status") ?? null,
+    exitCode: metadata.get("exit_code") ?? null,
+    body,
+  };
+}
+
 function isCommandTool(name: string, input: unknown): boolean {
   if (isCodeModeTool(name)) return false;
-  if (name === "Executing command" || name === "command_execution" || name === "shell" || name === "shellToolCall" || name === "bash") {
+  if (name === "command_execution" || name === "shell" || name === "shellToolCall" || name === "bash") {
     return true;
   }
   if (typeof input === "string") {
@@ -287,6 +326,25 @@ function displayToolName(name: string, input: unknown): string {
   return humanizeLabel(name);
 }
 
+function summarizeToolResult(result: string | undefined, isError: boolean | undefined, density: TranscriptDensity): string {
+  if (!result) return isError ? "Tool failed" : "Waiting for result";
+  const structured = parseStructuredToolResult(result);
+  if (structured) {
+    if (structured.body) {
+      return truncate(structured.body.split("\n")[0] ?? structured.body, density === "compact" ? 84 : 140);
+    }
+    if (structured.status === "completed") return "Completed";
+    if (structured.status === "failed" || structured.status === "error") {
+      return structured.exitCode ? `Failed with exit code ${structured.exitCode}` : "Failed";
+    }
+  }
+  const lines = result
+    .split(/\r?\n/)
+    .map((line) => compactWhitespace(line))
+    .filter(Boolean);
+  const firstLine = lines[0] ?? result;
+  return truncate(firstLine, density === "compact" ? 84 : 140);
+}
 
 type ToolDecisionRefs = {
   toolUseId?: string;
@@ -329,10 +387,6 @@ function findToolDecision(maps: ToolDecisionMaps, refs: ToolDecisionRefs): ToolR
   return null;
 }
 
-function wasToolDenied(decision: ToolRunDecision | null): boolean {
-  return Boolean(decision?.denialReason || decision?.invocation.status === "denied" || decision?.outcome === "denied");
-}
-
 function summarizeToolDecision(decision: ToolRunDecision | null): { label: string; className: string; detail?: string } | null {
   if (!decision) return null;
   if (decision.pendingAction) {
@@ -342,7 +396,7 @@ function summarizeToolDecision(decision: ToolRunDecision | null): { label: strin
       detail: `Action request ${decision.pendingAction.actionRequestId.slice(0, 8)}`,
     };
   }
-  if (wasToolDenied(decision)) {
+  if (decision.denialReason || decision.invocation.status === "denied" || decision.outcome === "denied") {
     return {
       label: "Denied",
       className: "text-red-700 dark:text-red-300",
@@ -392,24 +446,28 @@ function shouldHideNiceModeStderr(text: string): boolean {
 
 function groupToolBlocks(blocks: TranscriptBlock[]): TranscriptBlock[] {
   const grouped: TranscriptBlock[] = [];
-  let pending: TranscriptToolBlock[] = [];
+  let pending: Array<Extract<TranscriptBlock, { type: "tool" }>> = [];
+
   const flush = () => {
-    if (pending.length === 0) return;
+    const first = pending[0];
+    const last = pending.at(-1);
+    if (!first || !last) return;
     grouped.push({
-      type: pending.every((item) => item.command) ? "command_group" : "tool_group",
-      ts: pending[0]!.ts,
-      endTs: pending.at(-1)?.endTs,
+      type: "tool_group",
+      ts: first.ts,
+      endTs: last.endTs ?? last.ts,
       items: pending,
     });
     pending = [];
   };
+
   for (const block of blocks) {
     if (block.type === "tool") {
       pending.push(block);
-    } else {
-      flush();
-      grouped.push(block);
+      continue;
     }
+    flush();
+    grouped.push(block);
   }
   flush();
   return grouped;
@@ -505,15 +563,12 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
       const pending = toolUseId ? pendingToolBlocks.get(toolUseId) : undefined;
       if (pending && pending.status === "running") {
         pending.input = mergeToolInput(pending.input, entry.input);
-        pending.command = isCommandTool(entry.name, pending.input);
-        pending.name = displayToolName(entry.name, pending.input);
         continue;
       }
       const toolBlock: Extract<TranscriptBlock, { type: "tool" }> = {
         type: "tool",
         ts: entry.ts,
         name: displayToolName(entry.name, entry.input),
-        command: isCommandTool(entry.name, entry.input),
         toolUseId,
         invocationId: entry.invocationId,
         actionRequestId: entry.actionRequestId,
@@ -528,16 +583,13 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
 
     if (entry.kind === "tool_result") {
-      const resultName = entry.toolName ? displayToolName(entry.toolName, null) : undefined;
       const matched =
         pendingToolBlocks.get(entry.toolUseId)
-        ?? blocks.findLast((block): block is TranscriptToolBlock =>
-          block.type === "tool" && block.status === "running" && !block.toolUseId
-          && (!resultName || block.name === resultName),
-        );
+        ?? [...blocks].reverse().find((block): block is Extract<TranscriptBlock, { type: "tool" }> => block.type === "tool" && block.status === "running");
 
       if (matched) {
         matched.result = entry.content;
+        matched.isError = entry.isError;
         matched.status = entry.isError ? "error" : "completed";
         matched.endTs = entry.ts;
         pendingToolBlocks.delete(entry.toolUseId);
@@ -546,12 +598,11 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
           type: "tool",
           ts: entry.ts,
           endTs: entry.ts,
-          name: resultName ?? "Tool",
-          command: isCommandTool(entry.toolName ?? "tool", null),
+          name: entry.toolName ?? "tool",
           toolUseId: entry.toolUseId,
           input: null,
           result: entry.content,
-          resultOnly: true,
+          isError: entry.isError,
           status: entry.isError ? "error" : "completed",
         });
       }
@@ -651,7 +702,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
 
     const activeCommandBlock = [...blocks].reverse().find(
       (block): block is Extract<TranscriptBlock, { type: "tool" }> =>
-        block.type === "tool" && block.status === "running" && block.command,
+        block.type === "tool" && block.status === "running" && isCommandTool(block.name, block.input),
     );
     if (activeCommandBlock) {
       activeCommandBlock.result = activeCommandBlock.result
@@ -717,7 +768,6 @@ function transcriptBlockIdentity(block: TranscriptBlock): string {
       return `activity:${block.activityId ?? block.startTs}`;
     case "tool":
       return `tool:${block.toolUseId ?? block.ts}`;
-    case "command_group":
     case "tool_group":
       return `tool_group:${block.ts}`;
     case "stderr_group":
@@ -897,115 +947,228 @@ function ToolDecisionDetails({ decision, compact }: { decision: ToolRunDecision 
   );
 }
 
-function TranscriptToolRow({ item, density, decision, streaming }: {
-  item: TranscriptToolBlock;
+function TranscriptToolCard({
+  block,
+  density,
+  decision,
+}: {
+  block: Extract<TranscriptBlock, { type: "tool" }>;
   density: TranscriptDensity;
   decision: ToolRunDecision | null;
-  streaming: boolean;
 }) {
-  const [open, setOpen] = useState(false);
-  const detailId = useId();
-  const name = item.command ? "Command" : item.name;
-  const codeMode = isCodeModeTool(item.name);
-  const status = item.status === "error" ? "Failed"
-    : item.status === "completed" ? "Completed"
-    : streaming ? "Running" : "No result recorded";
-  const target = item.input != null && !codeMode
-    ? summarizeToolInput(item.name, item.input, density)
-    : null;
+  const [open, setOpen] = useState(block.status === "error" || Boolean(decision?.pendingAction || decision?.denialReason));
+  const compact = density === "compact";
+  const parsedResult = parseStructuredToolResult(block.result);
+  const statusLabel =
+    block.status === "running"
+      ? "Running"
+      : block.status === "error"
+        ? "Errored"
+        : "Completed";
+  const statusTone =
+    block.status === "running"
+      ? "text-blue-700 dark:text-blue-300"
+      : block.status === "error"
+        ? "text-red-700 dark:text-red-300"
+        : "text-emerald-700 dark:text-emerald-300";
+  const detailsClass = cn(
+    "space-y-3",
+    block.status === "error" && "rounded-xl border border-red-500/20 bg-red-500/[0.06] p-3",
+  );
+  const iconClass = cn(
+    "mt-0.5 h-3.5 w-3.5 shrink-0",
+    block.status === "error"
+      ? "text-red-600 dark:text-red-300"
+      : block.status === "completed"
+        ? "text-emerald-600 dark:text-emerald-300"
+        : "text-blue-600 dark:text-blue-300",
+  );
+  const summary = block.status === "running"
+    ? summarizeToolInput(block.name, block.input, density)
+    : block.status === "completed" && parsedResult?.body
+      ? truncate(parsedResult.body.split("\n")[0] ?? parsedResult.body, compact ? 84 : 140)
+      : summarizeToolResult(block.result, block.isError, density);
 
   return (
-    <li className="min-w-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={open ? detailId : undefined}
-        onClick={() => setOpen(!open)}
-        className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm px-2 text-left text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <ToolFamilyIcon name={item.name} className="size-3.5 shrink-0" />
-        <span className="shrink-0">{name}</span>
-        <span className={cn("min-w-0 flex-1 truncate font-mono", ANALYTICS_MASK_CLASS)}>{target}</span>
-        <ToolDecisionBadge decision={decision} />
-        <span className={cn("shrink-0", item.status === "error" && "text-destructive")}>{status}</span>
-        <ChevronRight className={cn("size-3.5 shrink-0", open && "rotate-90")} aria-hidden="true" />
-      </button>
+    <div className={cn(block.status === "error" && "rounded-xl border border-red-500/20 bg-red-500/[0.04] p-3")}>
+      <div className="flex items-start gap-2">
+        {block.status === "error" ? (
+          <CircleAlert className={iconClass} />
+        ) : block.status === "completed" ? (
+          <Check className={iconClass} />
+        ) : (
+          <ToolFamilyIcon name={block.name} className={iconClass} />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+              {block.name}
+            </span>
+            <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)", statusTone)}>
+              {statusLabel}
+            </span>
+            <ToolDecisionBadge decision={decision} />
+          </div>
+          <div className={cn("mt-1 break-words text-foreground/80", compact ? "text-xs" : "text-sm")}>
+            {summary}
+          </div>
+          <ToolDecisionInlineDetail decision={decision} />
+        </div>
+        <button
+          type="button"
+          className="mt-0.5 inline-flex h-5 w-5 items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
+          onClick={() => setOpen((value) => !value)}
+          aria-label={open ? "Collapse tool details" : "Expand tool details"}
+        >
+          {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+        </button>
+      </div>
       {open && (
-        <div id={detailId} className="space-y-2 rounded-md bg-muted/40 p-3 text-xs">
-          {item.input != null && <div>
-            <div className="text-muted-foreground">{codeMode ? "Code Mode input" : "Input"}</div>
-            <pre className={cn("max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono", ANALYTICS_MASK_CLASS)}>{formatToolPayload(item.input)}</pre>
-          </div>}
-          {item.result != null && <div>
-            <div className="text-muted-foreground">Result</div>
-            <pre className={cn("max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono", ANALYTICS_MASK_CLASS)}>{formatToolPayload(item.result)}</pre>
-          </div>}
-          {item.input == null && item.result == null && !decision ? <p>No details recorded.</p> : null}
-          <ToolDecisionDetails decision={decision} compact={density === "compact"} />
+        <div className="mt-3">
+          <div className={detailsClass}>
+            <div className={cn("grid gap-3", compact ? "grid-cols-1" : "lg:grid-cols-2")}>
+              <div>
+                <div className="mb-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+                  Input
+                </div>
+                <pre className={cn("overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro) text-foreground/80", ANALYTICS_MASK_CLASS)}>
+                  {formatToolPayload(block.input) || "<empty>"}
+                </pre>
+              </div>
+              <div>
+                <div className="mb-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+                  Result
+                </div>
+                <pre className={cn(ANALYTICS_MASK_CLASS,
+                  "overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro)",
+                  block.status === "error" ? "text-red-700 dark:text-red-300" : "text-foreground/80",
+                )}>
+                  {block.result ? formatToolPayload(block.result) : "Waiting for result..."}
+                </pre>
+              </div>
+            </div>
+            <ToolDecisionDetails decision={decision} compact={compact} />
+          </div>
         </div>
       )}
-    </li>
+    </div>
   );
 }
 
-function TranscriptToolGroup({ block, density, toolDecisionMaps, streaming }: {
-  block: Extract<TranscriptBlock, { type: "command_group" | "tool_group" }>;
+function TranscriptToolGroup({
+  block,
+  density,
+  toolDecisionMaps,
+  streaming,
+}: {
+  block: Extract<TranscriptBlock, { type: "tool_group" }>;
   density: TranscriptDensity;
   toolDecisionMaps: ToolDecisionMaps;
   streaming: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const historyId = useId();
-  const decisions = block.items.map((item) => findToolDecision(toolDecisionMaps, item));
-  const uniqueDecisions = [...new Set(decisions)];
-  const pendingApprovals = uniqueDecisions.filter((decision) => decision?.pendingAction);
-  const denials = uniqueDecisions.filter((decision) => !decision?.pendingAction && wasToolDenied(decision));
-  const highlightedDecision = pendingApprovals[0]
-    ?? denials[0]
-    ?? decisions.find(Boolean)
-    ?? null;
-  const failed = block.items.filter((item) => item.status === "error").length;
-  const running = streaming ? block.items.filter((item) => item.status === "running").length : 0;
+  const detailsId = useId();
+  const compact = density === "compact";
+  const rows = block.items.map((item) => {
+    const decision = findToolDecision(toolDecisionMaps, item);
+    const decisionLabel = summarizeToolDecision(decision)?.label;
+    const needsAttention = decisionLabel === "Needs approval" || decisionLabel === "Denied";
+    const isRunning = streaming && item.status === "running" && !needsAttention;
+    return { item, decision, needsAttention, isRunning };
+  });
+  const attention = rows.flatMap(({ needsAttention, decision }) => needsAttention && decision ? [decision] : []);
+  const firstDecision = rows.find(({ decision }) => decision)?.decision;
+  const summaryDecisions = attention.length ? [...new Set(attention)] : firstDecision ? [firstDecision] : [];
+  const failed = rows.filter(({ item }) => item.status === "error").length;
+  const running = rows.filter(({ isRunning }) => isRunning).length;
   const codeMode = block.items.some((item) => isCodeModeTool(item.name));
-  const results = block.items.filter((item) => item.resultOnly).length;
-  const calls = block.items.length - results;
-  const noun = block.type === "command_group" ? "command" : "tool call";
-  const callLabel = calls ? `${calls} ${noun}${calls === 1 ? "" : "s"}` : null;
-  const resultLabel = results ? `${results} unlinked result${results === 1 ? "" : "s"}` : null;
-  const title = [callLabel, codeMode ? "Code Mode" : null, resultLabel].filter(Boolean).join(" · ");
+  const title = [
+    `${rows.length} tool ${rows.length === 1 ? "entry" : "entries"}`,
+    codeMode ? "Code Mode" : null,
+    failed ? `${failed} failed` : null,
+    running ? `${running} running` : null,
+  ].filter(Boolean).join(" · ");
 
   return (
-    <div className="min-w-0">
+    <div className="rounded-xl border border-border/40 bg-muted/[0.25]">
       <button
         type="button"
+        className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-muted-foreground hover:text-foreground"
         aria-expanded={open}
-        aria-controls={open ? historyId : undefined}
-        onClick={() => setOpen(!open)}
-        className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm px-2 text-left text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        aria-controls={detailsId}
+        onClick={() => setOpen((value) => !value)}
       >
-        <Layers3 className="size-3.5 shrink-0" aria-hidden="true" />
-        <span className="min-w-0 flex-1">{title}</span>
-        {pendingApprovals.length > 1 && (
-          <span className="shrink-0 text-amber-700 dark:text-amber-300">{pendingApprovals.length} need approval</span>
-        )}
-        {(pendingApprovals.length === 1 || (pendingApprovals.length === 0 && denials.length === 0)) && (
-          <ToolDecisionBadge decision={highlightedDecision} />
-        )}
-        {denials.length > 0 && (
-          <span className="shrink-0 text-destructive">{denials.length} denied</span>
-        )}
-        {running ? <span className="shrink-0">{running} running</span> : null}
-        {failed ? <span className="shrink-0 text-destructive">{failed} failed</span> : null}
-        <ChevronRight className={cn("size-3.5 shrink-0", open && "rotate-90")} aria-hidden="true" />
+        {open ? <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" /> : <ChevronRight className="h-4 w-4 shrink-0" aria-hidden="true" />}
+        <ToolFamilyIcon name={codeMode ? "Code Mode" : block.items[0]?.name ?? "tool"} className="h-3.5 w-3.5 shrink-0" />
+        <span className="text-(length:--text-micro) font-semibold">{title}</span>
       </button>
-      <ToolDecisionInlineDetail decision={highlightedDecision} />
-      {open && (
-        <ol id={historyId} className="space-y-1 pl-5" aria-label="Tool calls">
-          {block.items.map((item, index) => (
-            <TranscriptToolRow key={`${item.toolUseId ?? item.ts}:${index}`} item={item} density={density} decision={decisions[index] ?? null} streaming={streaming} />
+      {summaryDecisions.length > 0 && (
+        <div className="space-y-1 px-3 pb-2.5">
+          {summaryDecisions.map((decision) => (
+            <div key={decision.invocation.id}>
+              <ToolDecisionBadge decision={decision} />
+              <ToolDecisionInlineDetail decision={decision} />
+            </div>
           ))}
-        </ol>
+        </div>
       )}
+      <div id={detailsId} hidden={!open}>
+        {open && (
+          <div className="space-y-2 border-t border-border/30 px-3 py-3">
+            {rows.map(({ item, decision, needsAttention, isRunning }, index) => (
+              <div key={`${item.ts}-${index}`} className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <span className={cn(
+                    "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border",
+                    item.status === "error"
+                      ? "border-red-500/25 bg-red-500/[0.08] text-red-600 dark:text-red-300"
+                      : isRunning
+                        ? "border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300"
+                        : "border-border/70 bg-background text-foreground/55",
+                  )}>
+                    <ToolFamilyIcon name={item.name} className="h-3 w-3" />
+                  </span>
+                  <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground")}>
+                    {isCodeModeTool(item.name) ? "Code Mode" : humanizeLabel(item.name)}
+                  </span>
+                  {!needsAttention && (
+                    <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)",
+                      isRunning && runningLabelText,
+                      item.status === "error" && "text-destructive",
+                      item.status === "running" && !isRunning && "text-muted-foreground",
+                    )}>
+                      {isRunning ? "Running" : item.status === "running" ? "No result recorded" : item.status === "error" ? "Errored" : "Completed"}
+                    </span>
+                  )}
+                  <ToolDecisionBadge decision={decision} />
+                </div>
+                <div className={cn("grid gap-2 pl-7", compact ? "grid-cols-1" : "lg:grid-cols-2")}>
+                  <div>
+                    <div className="mb-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">Input</div>
+                    <pre className={cn("overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro) text-foreground/80", ANALYTICS_MASK_CLASS)}>
+                      {formatToolPayload(item.input) || "<empty>"}
+                    </pre>
+                  </div>
+                  {item.result && (
+                    <div>
+                      <div className="mb-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">Result</div>
+                      <pre className={cn(ANALYTICS_MASK_CLASS,
+                        "overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro)",
+                        item.status === "error" ? "text-red-700 dark:text-red-300" : "text-foreground/80",
+                      )}>
+                        {formatToolPayload(item.result)}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+                <div className="pl-7">
+                  <ToolDecisionDetails decision={decision} compact={compact} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -1484,7 +1647,14 @@ export function RunTranscriptView({
               externalReferences={externalReferences}
             />
           )}
-          {(block.type === "tool_group" || block.type === "command_group") && (
+          {block.type === "tool" && (
+            <TranscriptToolCard
+              block={block}
+              density={density}
+              decision={findToolDecision(toolDecisionMaps, block)}
+            />
+          )}
+          {block.type === "tool_group" && (
             <TranscriptToolGroup block={block} density={density} toolDecisionMaps={toolDecisionMaps} streaming={streaming} />
           )}
           {block.type === "diff_group" && <TranscriptDiffGroup block={block} density={density} />}
