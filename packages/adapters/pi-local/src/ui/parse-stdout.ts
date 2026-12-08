@@ -40,17 +40,21 @@ type PiTranscriptState = {
   pendingTools: Map<string, string>;
   finishedTools: Set<string>;
   anonymousTools: Map<string, { id: string; finished: boolean }[]>;
+  unmatchedResults: Extract<TranscriptEntry, { kind: "tool_result" }>[];
   nextAnonymousTool: number;
 };
 
 function createState(): PiTranscriptState {
-  return { pendingTools: new Map(), finishedTools: new Set(), anonymousTools: new Map(), nextAnonymousTool: 1 };
+  return { pendingTools: new Map(), finishedTools: new Set(), anonymousTools: new Map(), unmatchedResults: [], nextAnonymousTool: 1 };
 }
 
-function clearTurnTools(state: PiTranscriptState) {
+function finishTurn(state: PiTranscriptState) {
+  const results = state.unmatchedResults;
   state.pendingTools.clear();
   state.finishedTools.clear();
   state.anonymousTools.clear();
+  state.unmatchedResults = [];
+  return results;
 }
 
 function trackAnonymousTool(state: PiTranscriptState, name: string, finished: boolean) {
@@ -65,6 +69,7 @@ export function createPiStdoutParser() {
   let state = createState();
   return {
     parseLine: (line: string, ts: string) => parseLine(line, ts, state),
+    pendingEntries: () => state.unmatchedResults,
     reset: () => { state = createState(); },
   };
 }
@@ -156,8 +161,7 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
 
   // Turn lifecycle
   if (type === "turn_start") {
-    clearTurnTools(state);
-    return [];
+    return finishTurn(state);
   }
 
   if (type === "turn_end") {
@@ -199,6 +203,13 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
         } else {
           contentStr = JSON.stringify(content);
         }
+
+        if (!providerId) {
+          const index = state.unmatchedResults.findIndex((result) => (
+            result.toolName === toolName && result.content === contentStr && result.isError === isError
+          ));
+          if (index !== -1) state.unmatchedResults.splice(index, 1);
+        }
         
         entries.push({
           kind: "tool_result",
@@ -211,8 +222,7 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
       }
     }
 
-    clearTurnTools(state);
-    return entries;
+    return entries.concat(finishTurn(state));
   }
 
   // Message streaming
@@ -310,19 +320,6 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
     const providerId = asString(parsed.toolCallId);
     if (state.finishedTools.has(providerId)) return [];
     const toolName = asString(parsed.toolName, state.pendingTools.get(providerId) ?? "tool");
-    let toolCallId = providerId;
-    if (providerId) {
-      state.finishedTools.add(providerId);
-      state.pendingTools.delete(providerId);
-    } else {
-      const pending = state.anonymousTools.get(toolName)?.filter((tool) => !tool.finished) ?? [];
-      // Parallel same-name calls can finish out of order. Pi's turn summary
-      // lists results in call order, so wait for it when the ID is ambiguous.
-      if (pending.length > 1) return [];
-      const tool = pending[0] ?? trackAnonymousTool(state, toolName, true);
-      tool.finished = true;
-      toolCallId = tool.id;
-    }
     const result = parsed.result;
     const isError = parsed.isError === true;
     
@@ -345,14 +342,31 @@ function parseLine(line: string, ts: string, state: PiTranscriptState): Transcri
       contentStr = String(result);
     }
     
-    return [{
+    const entry: Extract<TranscriptEntry, { kind: "tool_result" }> = {
       kind: "tool_result",
       ts,
-      toolUseId: toolCallId,
+      toolUseId: providerId,
       toolName,
       content: contentStr,
       isError,
-    }];
+    };
+    if (providerId) {
+      state.finishedTools.add(providerId);
+      state.pendingTools.delete(providerId);
+      return [entry];
+    }
+
+    const pending = state.anonymousTools.get(toolName)?.filter((tool) => !tool.finished) ?? [];
+    // Pi's turn summary is in call order; parallel execution results may not be.
+    if (pending.length > 1) {
+      entry.toolUseId = `pi:anonymous:${state.nextAnonymousTool++}`;
+      state.unmatchedResults.push(entry);
+      return [];
+    }
+    const tool = pending[0] ?? trackAnonymousTool(state, toolName, true);
+    tool.finished = true;
+    entry.toolUseId = tool.id;
+    return [entry];
   }
 
   // Fallback for unknown event types

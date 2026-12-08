@@ -336,12 +336,26 @@ describe("RunTranscriptView", () => {
             {
               kind: "tool_call",
               ts: "2026-03-12T00:00:00.000Z",
+              name: "bash",
+              invocationId: "denied-invocation",
+              input: { command: "synthetic command" },
+            },
+            {
+              kind: "tool_call",
+              ts: "2026-03-12T00:00:00.000Z",
               name: "send_email",
               invocationId,
               input: { to: "redacted@example.com" },
             },
           ]}
-          toolDecisions={[decision]}
+          toolDecisions={[{
+            ...decision,
+            invocation: { ...decision.invocation, id: "denied-invocation", toolName: "bash", status: "denied" },
+            actionRequest: null,
+            pendingAction: null,
+            denialReason: "Command denied",
+            outcome: "denied",
+          }, decision]}
         />
       </ThemeProvider>,
     );

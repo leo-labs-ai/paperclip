@@ -6,6 +6,8 @@ export type { TranscriptEntry, StdoutLineParser, CreateConfigValues } from "@pap
 
 export interface StatefulStdoutParser {
   parseLine: (line: string, ts: string) => import("@paperclipai/adapter-utils").TranscriptEntry[];
+  /** Recorded entries that cannot yet be correlated at the end of this snapshot. */
+  pendingEntries?: () => import("@paperclipai/adapter-utils").TranscriptEntry[];
   reset: () => void;
 }
 

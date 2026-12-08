@@ -945,7 +945,8 @@ function TranscriptToolGroup({ block, density, toolDecisionMaps }: {
   const [open, setOpen] = useState(false);
   const historyId = useId();
   const decisions = block.items.map((item) => findToolDecision(toolDecisionMaps, item));
-  const highlightedDecision = decisions.find((decision) => decision?.pendingAction || decision?.denialReason)
+  const highlightedDecision = decisions.find((decision) => decision?.pendingAction)
+    ?? decisions.find((decision) => decision?.denialReason)
     ?? decisions.find(Boolean)
     ?? null;
   const failed = block.items.filter((item) => item.status === "error").length;
