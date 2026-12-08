@@ -1,6 +1,8 @@
-// @vitest-environment node
+// @vitest-environment jsdom
 
 import { describe, expect, it } from "vitest";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
 import { buildTranscript, type RunLogChunk, type TranscriptEntry } from "../../adapters";
@@ -129,9 +131,52 @@ describe("RunTranscriptView", () => {
 
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toMatchObject({
-      type: "command_group",
+      type: "tool_group",
       items: [{ result: "file-a\nfile-b", status: "running" }],
     });
+  });
+
+  it("discloses adjacent tools together and keeps Code Mode and errors visible when closed", () => {
+    const ts = "2026-03-12T00:00:00.000Z";
+    const entries: TranscriptEntry[] = [
+      { kind: "tool_call", ts, toolUseId: "read", name: "read", input: { path: "README.md" } },
+      { kind: "tool_call", ts, toolUseId: "cmd", name: "bash", input: { command: "run-checks" } },
+      { kind: "tool_call", ts, toolUseId: "shell", name: "shell", input: { command: "run-lint" } },
+      { kind: "tool_call", ts, toolUseId: "script", name: "mcp__codemode__execute", input: { code: "batched-work" } },
+      { kind: "tool_result", ts, toolUseId: "script", content: "batched result", isError: false },
+      { kind: "tool_result", ts, toolUseId: "cmd", content: "command failure details", isError: true },
+      { kind: "tool_result", ts, toolUseId: "shell", content: "lint passed", isError: false },
+      { kind: "assistant", ts, text: "Here is the reply." },
+    ];
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      act(() => root.render(<ThemeProvider><RunTranscriptView entries={entries} /></ThemeProvider>));
+      const groups = host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]");
+      expect(groups).toHaveLength(1);
+      const [group] = groups;
+      expect(group.getAttribute("aria-expanded")).toBe("false");
+      expect(group.textContent).toBe("4 tool entries · Code Mode · 1 failed");
+      expect(host.textContent).toContain("Here is the reply.");
+      expect(host.textContent).not.toContain("command failure details");
+      expect(host.textContent).not.toContain("batched-work");
+
+      act(() => group.click());
+      expect(group.getAttribute("aria-expanded")).toBe("true");
+      expect(host.textContent).toContain("command failure details");
+      expect(host.textContent).toContain("batched-work");
+      expect(host.textContent).toContain("batched result");
+      const [checkInput, checkResult, lintInput, lintResult] = Array.from(host.querySelectorAll("pre"))
+        .slice(1, 5).map((node) => node.textContent);
+      expect(checkInput).toContain("run-checks");
+      expect(checkResult).toBe("command failure details");
+      expect(lintInput).toContain("run-lint");
+      expect(lintResult).toBe("lint passed");
+      act(() => group.click());
+      expect(host.textContent).not.toContain("batched result");
+    } finally {
+      act(() => root.unmount());
+    }
   });
 
   it("renders assistant and thinking content as markdown in compact mode", () => {
@@ -292,7 +337,15 @@ describe("RunTranscriptView", () => {
       <ThemeProvider>
         <RunTranscriptView
           density="compact"
+          streaming
           entries={[
+            {
+              kind: "tool_call",
+              ts: "2026-03-12T00:00:00.000Z",
+              name: "bash",
+              invocationId: "denied-invocation",
+              input: { command: "synthetic command" },
+            },
             {
               kind: "tool_call",
               ts: "2026-03-12T00:00:00.000Z",
@@ -301,12 +354,21 @@ describe("RunTranscriptView", () => {
               input: { to: "redacted@example.com" },
             },
           ]}
-          toolDecisions={[decision]}
+          toolDecisions={[{
+            ...decision,
+            invocation: { ...decision.invocation, id: "denied-invocation", toolName: "bash", status: "denied" },
+            actionRequest: null,
+            pendingAction: null,
+            denialReason: "Command denied",
+            outcome: "denied",
+          }, decision]}
         />
       </ThemeProvider>,
     );
 
     expect(html).toContain("Needs approval");
+    expect(html).toContain("Denied");
+    expect(html).not.toMatch(/\d+ running/);
     expect(html).toContain(`Action request ${actionRequestId.slice(0, 8)}`);
   });
 

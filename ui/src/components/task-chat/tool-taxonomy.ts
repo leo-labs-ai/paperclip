@@ -8,6 +8,7 @@ import {
   Brain,
   ChevronsLeftRightEllipsis,
   CircleHelp,
+  Code2,
   Clock3,
   FilePenLine,
   Image,
@@ -28,6 +29,7 @@ export type ToolIcon = ComponentType<SVGProps<SVGSVGElement>>;
 
 export type ToolFamily =
   | "terminal"
+  | "code_mode"
   | "grep"
   | "search"
   | "read"
@@ -102,6 +104,15 @@ export function mcpToolIdentity(name: string): McpIdentity | null {
   if (doubleUnderscore) return { namespace: doubleUnderscore[1], name: doubleUnderscore[2] };
   const dotted = name.match(/^mcp\.([^.]+)\.(.+)$/i);
   return dotted ? { namespace: dotted[1], name: dotted[2] } : null;
+}
+
+export function isCodeModeTool(name: string | undefined | null, namespace?: string | null): boolean {
+  const raw = name?.trim() ?? "";
+  const mcp = mcpToolIdentity(raw);
+  const normalize = (value: string) => value.toLowerCase().replace(/[ _-]/g, "");
+  const tool = normalize(mcp?.name ?? raw);
+  return tool === "codemode"
+    || (normalize(mcp?.namespace ?? namespace ?? "") === "codemode" && tool === "execute");
 }
 
 function identifierWords(value: string): string[] {
@@ -292,6 +303,7 @@ function actionFamily(action: Action): ToolFamily {
 
 const FAMILY_ICONS: Record<ToolFamily, ToolIcon> = {
   terminal: Terminal,
+  code_mode: Code2,
   grep: SearchCode,
   search: Search,
   read: BookOpen,
@@ -370,7 +382,10 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
   const semanticName = (parsedMcp?.name ?? rawName).trim();
   const words = identifierWords(semanticName);
   const key = normalizedKey(semanticName);
-  const exact = EXACT_ACTIONS[key];
+  const codeMode = isCodeModeTool(rawName, namespace);
+  const exact: ExactAction | undefined = codeMode
+    ? { action: "run", running: "Running Code Mode", completed: "Ran Code Mode", family: "code_mode", group: group("code_mode", "Code Mode call", "Code Mode calls") }
+    : EXACT_ACTIONS[key];
   const operationAction = OPERATION_ACTIONS[(input.operation ?? "").trim().toLowerCase()];
   const inferred = inferredAction(words);
   const action = exact?.action ?? operationAction ?? inferred ?? "other";
@@ -383,7 +398,7 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
         : isGenericToolName(semanticName)
           ? "unnamed"
           : "fallback";
-  const displayName = isGenericToolName(semanticName) ? "Unnamed tool" : humanizeToolName(semanticName);
+  const displayName = codeMode ? "Code Mode" : isGenericToolName(semanticName) ? "Unnamed tool" : humanizeToolName(semanticName);
   const identifierLikeName = /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(semanticName);
   const objectWords = inferred && identifierLikeName && words.length > 1 ? words.slice(1) : [];
   const object = objectWords.length ? sentenceCase(objectWords).replace(/^./, (letter) => letter.toLowerCase()) : undefined;
@@ -395,7 +410,7 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
         : { running: `Running ${displayName}`, completed: `Ran ${displayName}` }
       : actionCopy(action, exact ? undefined : object);
   const semanticFamily = exact?.family ?? actionFamily(action);
-  const family = transport === "mcp" ? "mcp" : semanticFamily;
+  const family = transport === "mcp" && !codeMode ? "mcp" : semanticFamily;
   const sourceLabel = namespace
     ? humanizeToolName(namespace)
     : transport === "mcp"
