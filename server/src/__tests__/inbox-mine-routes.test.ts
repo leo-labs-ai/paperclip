@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companyMemberships, heartbeatRuns, issueComments, issueInboxArchives, issueLabels, issues, labels } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -69,9 +69,31 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const failedTask = await addTask(f.companyId, f.userId, { title: "Failed task", status: "blocked", assigneeAgentId: failedAgent.id });
     const resolvedTask = await addTask(f.companyId, f.userId, { title: "Resolved task", status: "done", assigneeAgentId: resolvedAgent.id });
     const supersededTask = await addTask(f.companyId, f.userId, { title: "Superseded failure", assigneeAgentId: supersededAgent.id });
-    await ctx.db.insert(issueInboxArchives).values({ companyId: f.companyId, issueId: archivedParent.id, userId: f.userId });
+    const otherParent = await addTask(f.companyId, f.userId, { title: "Another archived parent", status: "done" });
+    await ctx.db.insert(issueInboxArchives).values([archivedParent, otherParent].map((parent) => ({
+      companyId: f.companyId, issueId: parent.id, userId: f.userId,
+    })));
+    const [zebra, alpha] = await ctx.db.insert(labels).values([
+      { companyId: f.companyId, name: "Zebra", color: "#333333" },
+      { companyId: f.companyId, name: "Alpha", color: "#000000" },
+    ]).returning();
+    await ctx.db.insert(issueLabels).values([zebra!, alpha!].map(({ id }) => ({
+      companyId: f.companyId, issueId: archivedParent.id, labelId: id,
+    })));
+    // These events precede the archive. A newer Inbox-local event does not affect activity.
+    const lastActivity = new Date(archivedParent.updatedAt.getTime() - 2_000);
+    await ctx.db.update(issues).set({ updatedAt: new Date(lastActivity.getTime() - 1_000) })
+      .where(eq(issues.id, archivedParent.id));
+    await ctx.db.insert(issueComments).values({
+      companyId: f.companyId, issueId: archivedParent.id, authorType: "system", body: "Parent update", createdAt: lastActivity,
+    });
+    await ctx.db.insert(activityLog).values({
+      companyId: f.companyId, actorType: "user", actorId: f.userId, action: "issue.read_marked",
+      entityType: "issue", entityId: archivedParent.id, createdAt: new Date(archivedParent.updatedAt.getTime() + 1_000),
+    });
     await addTask(f.companyId, f.userId, { parentId: indexedParent.id });
     await addTask(f.companyId, f.userId, { parentId: archivedParent.id });
+    await addTask(f.companyId, f.userId, { parentId: otherParent.id });
     await ctx.db.insert(heartbeatRuns).values([
       { companyId: f.companyId, agentId: failedAgent.id, issueId: failedTask.id, status: "failed", responsibleUserId: f.userId, contextSnapshot: { issueId: failedTask.id }, createdAt: new Date("2026-11-01T00:00:01Z") },
       { companyId: f.companyId, agentId: resolvedAgent.id, issueId: resolvedTask.id, status: "failed", responsibleUserId: f.userId, contextSnapshot: { issueId: resolvedTask.id }, createdAt: new Date("2026-11-01T00:00:02Z") },
@@ -91,7 +113,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const failures = await request(app).get(runsPath)
       .query({ summary: true, latestFailuresOnly: true, limit: 200 }).expect(200);
     const parent = await request(app).get(`/api/companies/${f.companyId}/issues`)
-      .query({ view: "index", ids: archivedParent.id, includeRoutineExecutions: true, limit: 100 }).expect(200);
+      .query({ view: "index", ids: [archivedParent.id, otherParent.id].join(","), includeRoutineExecutions: true, limit: 100 }).expect(200);
     const failureIds = [failedTask.id, resolvedTask.id].sort();
     const rich = await request(app).get(`/api/companies/${f.companyId}/issues`)
       .query({ view: "rows", ids: failureIds.join(","), includeRoutineExecutions: true, limit: 100 }).expect(200);
@@ -103,7 +125,13 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     expect(sortedContext(snapshot.contextIssues)).toEqual(sortedContext([...parent.body, ...rich.body]));
     expect(snapshot.failureIssueIds).toEqual(failureIds);
     expect(snapshot.contextIssues).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: indexedParent.id })]));
-    expect(snapshot.contextIssues.find(row => row.id === archivedParent.id)).toMatchObject({ title: "Archived parent", listProjection: "index" });
+    expect(snapshot.contextIssues.filter(row => row.listProjection === "index")).toEqual(parent.body);
+    expect(snapshot.contextIssues.find(row => row.id === archivedParent.id)).toMatchObject({
+      title: "Archived parent",
+      listProjection: "index",
+      labelIds: [alpha!.id, zebra!.id],
+      lastActivityAt: lastActivity.toISOString(),
+    });
     expect(snapshot.contextIssues.find(row => row.id === failedTask.id)?.interruption).toMatchObject({ state: "failed", canRetry: true });
     expect(snapshot.contextIssues.find(row => row.id === resolvedTask.id)?.interruption).toMatchObject({ state: "resolved", canRetry: false });
     expect(snapshot.failureRuns.map(run => run.agentId)).not.toContain(supersededAgent.id);

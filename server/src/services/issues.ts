@@ -1903,8 +1903,8 @@ export type IssueListPhase =
 export interface IssueListOptions {
   /** Wraps each internal read so callers can report per-phase timing. */
   timePhase?: <T>(phase: IssueListPhase, read: () => Promise<T>) => Promise<T>;
-  /** Internal to `listBlockerAttentionRoots`: return `IssueBlockerAttentionRoot` rows. */
-  rows?: "blocker_attention_roots";
+  /** Internal projections for blocker attention and Inbox Mine parent context. */
+  rows?: "blocker_attention_roots" | "inbox_parent_context";
 }
 
 const untimedIssueListPhase = <T>(_phase: IssueListPhase, read: () => Promise<T>) => read();
@@ -8839,7 +8839,34 @@ export function issueService(db: Db) {
           filters?.readCondition,
         ))
         : paginate(searchedSource.where(and(...conditions)).orderBy(...orderBy).$dynamic());
-      const pageRows = await timePhase("query", async () => pageQuery);
+      // Inbox parent lookups are bounded by explicit IDs and return compact rows.
+      // Load the labels and activity with the page; watchdogs are not part of that projection.
+      const parentContextRows = options?.rows === "inbox_parent_context"
+        ? await timePhase("query", async () => {
+          const parentLabels = db.select({
+            labels: sql<Array<Omit<IssueLabelRow, "createdAt" | "updatedAt"> & {
+              createdAt: string;
+              updatedAt: string;
+            }>>`json_agg(json_build_object(
+              'id', ${labels.id}, 'companyId', ${labels.companyId},
+              'name', ${labels.name}, 'color', ${labels.color},
+              'createdAt', ${labels.createdAt}, 'updatedAt', ${labels.updatedAt}
+            ) ORDER BY ${labels.name}, ${labels.id})`.as("parent_labels"),
+          }).from(issueLabels).innerJoin(labels, eq(issueLabels.labelId, labels.id))
+            .where(eq(issueLabels.issueId, issues.id)).as("parent_labels_for_issue");
+          return paginate(db.select({
+            ...selectedFields,
+            parentLabels: parentLabels.labels,
+            parentLastActivityAt: sql`GREATEST(
+              ${issues.updatedAt}, ${issueLatestCommentAtExpr(companyId)}, ${issueLatestLogAtExpr(companyId)}
+            )`.mapWith(issues.updatedAt),
+          }).from(issues).leftJoinLateral(parentLabels, sql`true`)
+            .where(and(...conditions)).orderBy(...orderBy).$dynamic());
+        })
+        : undefined;
+      const parentContextById = parentContextRows && new Map(parentContextRows.map((row) => [row.id, row]));
+      const pageRows = parentContextRows?.map(({ parentLabels, parentLastActivityAt, ...issue }) => issue)
+        ?? await timePhase("query", async () => pageQuery);
       if (pageIds) {
         const position = new Map(pageIds.map((id, index) => [id, index]));
         pageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
@@ -8863,14 +8890,25 @@ export function issueService(db: Db) {
         blockedByMap,
         liveDescendantCountByIssueId,
       ] = await Promise.all([
-        timePhase("labels", () => withIssueLabels(db, rows)),
+        parentContextById
+          ? rows.map((row) => {
+            const parentLabels = (parentContextById.get(row.id)?.parentLabels ?? []).map((label) => ({
+              ...label,
+              createdAt: new Date(label.createdAt),
+              updatedAt: new Date(label.updatedAt),
+            }));
+            return { ...row, labels: parentLabels, labelIds: parentLabels.map((label) => label.id), watchdog: null };
+          })
+          : timePhase("labels", () => withIssueLabels(db, rows)),
         filters?.listProjection === "index"
           ? Promise.resolve(new Map<string, IssueActiveRunRow>())
           : timePhase("active_runs", () => activeRunMapForIssues(db, rows)),
         contextUserId
           ? timePhase("user_stats", () => userStatsForIssues(db, companyId, contextUserId, issueIds))
           : Promise.resolve([]),
-        timePhase("last_activity", () => lastActivityStatsForIssues(db, companyId, issueIds)),
+        parentContextRows
+          ? Promise.resolve([])
+          : timePhase("last_activity", () => lastActivityStatsForIssues(db, companyId, issueIds)),
         contextUserId
           ? timePhase("archives", () => inboxArchiveRowsForIssues(db, companyId, contextUserId, issueIds))
           : Promise.resolve([]),
@@ -8910,7 +8948,7 @@ export function issueService(db: Db) {
       if (!contextUserId) {
         return withRuns.map((row) => {
           const activity = lastActivityByIssueId.get(row.id);
-          const lastActivityAt =
+          const lastActivityAt = parentContextById?.get(row.id)?.parentLastActivityAt ??
             latestIssueActivityAt(
               row.updatedAt,
               activity?.latestCommentAt ?? null,
