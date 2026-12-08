@@ -329,6 +329,10 @@ function findToolDecision(maps: ToolDecisionMaps, refs: ToolDecisionRefs): ToolR
   return null;
 }
 
+function wasToolDenied(decision: ToolRunDecision | null): boolean {
+  return Boolean(decision?.denialReason || decision?.invocation.status === "denied" || decision?.outcome === "denied");
+}
+
 function summarizeToolDecision(decision: ToolRunDecision | null): { label: string; className: string; detail?: string } | null {
   if (!decision) return null;
   if (decision.pendingAction) {
@@ -338,7 +342,7 @@ function summarizeToolDecision(decision: ToolRunDecision | null): { label: strin
       detail: `Action request ${decision.pendingAction.actionRequestId.slice(0, 8)}`,
     };
   }
-  if (decision.denialReason || decision.invocation.status === "denied" || decision.outcome === "denied") {
+  if (wasToolDenied(decision)) {
     return {
       label: "Denied",
       className: "text-red-700 dark:text-red-300",
@@ -524,10 +528,12 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
 
     if (entry.kind === "tool_result") {
+      const resultName = entry.toolName ? displayToolName(entry.toolName, null) : undefined;
       const matched =
         pendingToolBlocks.get(entry.toolUseId)
         ?? blocks.findLast((block): block is TranscriptToolBlock =>
-          block.type === "tool" && block.status === "running" && !block.toolUseId,
+          block.type === "tool" && block.status === "running" && !block.toolUseId
+          && (!resultName || block.name === resultName),
         );
 
       if (matched) {
@@ -540,7 +546,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
           type: "tool",
           ts: entry.ts,
           endTs: entry.ts,
-          name: displayToolName(entry.toolName ?? "tool", null),
+          name: resultName ?? "Tool",
           command: isCommandTool(entry.toolName ?? "tool", null),
           toolUseId: entry.toolUseId,
           input: null,
@@ -951,8 +957,11 @@ function TranscriptToolGroup({ block, density, toolDecisionMaps, streaming }: {
   const [open, setOpen] = useState(false);
   const historyId = useId();
   const decisions = block.items.map((item) => findToolDecision(toolDecisionMaps, item));
-  const highlightedDecision = decisions.find((decision) => decision?.pendingAction)
-    ?? decisions.find((decision) => decision?.denialReason)
+  const uniqueDecisions = [...new Set(decisions)];
+  const pendingApprovals = uniqueDecisions.filter((decision) => decision?.pendingAction);
+  const denials = uniqueDecisions.filter((decision) => !decision?.pendingAction && wasToolDenied(decision));
+  const highlightedDecision = pendingApprovals[0]
+    ?? denials[0]
     ?? decisions.find(Boolean)
     ?? null;
   const failed = block.items.filter((item) => item.status === "error").length;
@@ -976,7 +985,15 @@ function TranscriptToolGroup({ block, density, toolDecisionMaps, streaming }: {
       >
         <Layers3 className="size-3.5 shrink-0" aria-hidden="true" />
         <span className="min-w-0 flex-1">{title}</span>
-        <ToolDecisionBadge decision={highlightedDecision} />
+        {pendingApprovals.length > 1 && (
+          <span className="shrink-0 text-amber-700 dark:text-amber-300">{pendingApprovals.length} need approval</span>
+        )}
+        {(pendingApprovals.length === 1 || (pendingApprovals.length === 0 && denials.length === 0)) && (
+          <ToolDecisionBadge decision={highlightedDecision} />
+        )}
+        {denials.length > 0 && (
+          <span className="shrink-0 text-destructive">{denials.length} denied</span>
+        )}
         {running ? <span className="shrink-0">{running} running</span> : null}
         {failed ? <span className="shrink-0 text-destructive">{failed} failed</span> : null}
         <ChevronRight className={cn("size-3.5 shrink-0", open && "rotate-90")} aria-hidden="true" />

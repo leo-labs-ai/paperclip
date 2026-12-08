@@ -139,6 +139,7 @@ describe("RunTranscriptView", () => {
   it("starts mixed tool batches collapsed with failures and Code Mode visible in the summary", () => {
     const ts = "2026-03-12T00:00:00.000Z";
     const entries: TranscriptEntry[] = [
+      { kind: "tool_call", ts, name: "bash", input: { command: "anonymous-command" } },
       { kind: "tool_call", ts, toolUseId: "read-1", name: "read", input: { path: "README.md" } },
       { kind: "tool_call", ts, toolUseId: "cmd-1", name: "bash", input: { command: "run-checks" } },
       { kind: "tool_call", ts, toolUseId: "script-1", name: "mcp__codemode__execute", input: { code: "batched-work" } },
@@ -154,7 +155,7 @@ describe("RunTranscriptView", () => {
       act(() => root.render(<ThemeProvider><RunTranscriptView entries={entries} /></ThemeProvider>));
       const group = host.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
       expect(group.getAttribute("aria-expanded")).toBe("false");
-      expect(group.textContent).toContain("3 tool calls · Code Mode");
+      expect(group.textContent).toContain("4 tool calls · Code Mode");
       expect(group.textContent).toContain("1 unlinked result");
       expect(group.textContent).toContain("1 failed");
       expect(group.textContent).not.toContain("running");
@@ -365,6 +366,7 @@ describe("RunTranscriptView", () => {
     );
 
     expect(html).toContain("Needs approval");
+    expect(html).toContain("1 denied");
     expect(html).toContain(`Action request ${actionRequestId.slice(0, 8)}`);
   });
 
