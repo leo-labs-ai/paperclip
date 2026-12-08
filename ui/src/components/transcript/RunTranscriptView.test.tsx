@@ -1,6 +1,8 @@
-// @vitest-environment node
+// @vitest-environment jsdom
 
 import { describe, expect, it } from "vitest";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
 import { buildTranscript, type RunLogChunk, type TranscriptEntry } from "../../adapters";
@@ -132,6 +134,44 @@ describe("RunTranscriptView", () => {
       type: "command_group",
       items: [{ result: "file-a\nfile-b", status: "running" }],
     });
+  });
+
+  it("starts mixed tool batches collapsed with failures and Code Mode visible in the summary", () => {
+    const ts = "2026-03-12T00:00:00.000Z";
+    const entries: TranscriptEntry[] = [
+      { kind: "tool_call", ts, toolUseId: "read-1", name: "read", input: { path: "README.md" } },
+      { kind: "tool_call", ts, toolUseId: "cmd-1", name: "bash", input: { command: "run-checks" } },
+      { kind: "tool_call", ts, toolUseId: "script-1", name: "mcp__codemode__execute", input: { code: "batched-work" } },
+      { kind: "tool_result", ts, toolUseId: "cmd-1", content: "command failure details", isError: true },
+      { kind: "tool_result", ts, toolUseId: "script-1", content: "batched result", isError: false },
+      { kind: "assistant", ts, text: "Here is the reply." },
+    ];
+    expect(normalizeTranscript(entries, false).map((block) => block.type)).toEqual(["tool_group", "message"]);
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      act(() => root.render(<ThemeProvider><RunTranscriptView entries={entries} /></ThemeProvider>));
+      const group = host.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      expect(group.getAttribute("aria-expanded")).toBe("false");
+      expect(group.textContent).toContain("3 tool calls · Code Mode");
+      expect(group.textContent).toContain("1 failed");
+      expect(host.textContent).toContain("Here is the reply.");
+      expect(host.textContent).not.toContain("command failure details");
+      expect(host.textContent).not.toContain("batched-work");
+
+      act(() => group.click());
+      expect(group.getAttribute("aria-expanded")).toBe("true");
+      const script = [...host.querySelectorAll<HTMLButtonElement>("ol button")]
+        .find((button) => button.textContent?.includes("Code Mode"))!;
+      expect(script.getAttribute("aria-expanded")).toBe("false");
+      act(() => script.click());
+      expect(host.textContent).toContain("batched-work");
+      expect(host.textContent).toContain("batched result");
+      act(() => group.click());
+      expect(host.textContent).not.toContain("batched result");
+    } finally {
+      act(() => root.unmount());
+    }
   });
 
   it("renders assistant and thinking content as markdown in compact mode", () => {

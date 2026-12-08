@@ -10,6 +10,7 @@ import { protocolActivityPresentation, providerNoticeSeverity } from "./task-cha
 type Activity = TaskChatActivityPhaseItem["items"][number];
 const labels: Record<ToolFamily, string> = {
   terminal: "Ran commands",
+  code_mode: "Ran Code Mode",
   grep: "Searched files",
   search: "Searched files",
   read: "Read files",

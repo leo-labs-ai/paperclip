@@ -36,14 +36,57 @@ function extractTextContent(content: string | Array<{ type: string; text?: strin
   return { text, thinking };
 }
 
-// Track pending tool calls for proper toolUseId matching
-let pendingToolCalls = new Map<string, { toolName: string; args: unknown }>();
+type PiTranscriptState = {
+  textBlocks: Map<string, string>;
+  pendingTools: Map<string, string>;
+  finishedTools: Set<string>;
+};
 
-export function resetParserState(): void {
-  pendingToolCalls.clear();
+function createState(): PiTranscriptState {
+  return { textBlocks: new Map(), pendingTools: new Map(), finishedTools: new Set() };
+}
+
+export function createPiStdoutParser() {
+  let state = createState();
+  return {
+    parseLine: (line: string, ts: string) => parseLine(line, ts, state),
+    reset: () => { state = createState(); },
+  };
+}
+
+// Pi repeats streamed blocks at message, turn, and agent boundaries. Snapshots
+// also supply text that was never streamed (or whose final delta was omitted).
+function appendSnapshot(
+  state: PiTranscriptState,
+  index: number | string,
+  kind: "assistant" | "thinking",
+  fullText: string,
+  ts: string,
+): TranscriptEntry[] {
+  const key = kind + ":" + index;
+  const seen = state.textBlocks.get(key) ?? state.textBlocks.get(kind + ":legacy") ?? "";
+  if (!fullText.startsWith(seen) || fullText === seen) return [];
+  state.textBlocks.set(key, fullText);
+  return [{ kind, ts, text: fullText.slice(seen.length), delta: true }];
+}
+
+function assistantSnapshot(state: PiTranscriptState, message: Record<string, unknown>, ts: string): TranscriptEntry[] {
+  if (message.role !== "assistant") return [];
+  if (typeof message.content === "string") return appendSnapshot(state, 0, "assistant", message.content, ts);
+  if (!Array.isArray(message.content)) return [];
+  return message.content.flatMap((part, index) => {
+    const block = asRecord(part);
+    if (block?.type === "text") return appendSnapshot(state, index, "assistant", asString(block.text), ts);
+    if (block?.type === "thinking") return appendSnapshot(state, index, "thinking", asString(block.thinking), ts);
+    return [];
+  });
 }
 
 export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
+  return parseLine(line, ts, createState());
+}
+
+function parseLine(line: string, ts: string, state: PiTranscriptState): TranscriptEntry[] {
   const parsed = asRecord(safeJsonParse(line));
   if (!parsed) {
     // Non-JSON line, treat as raw stdout
@@ -57,6 +100,7 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
   // RPC protocol messages and adapter-generated progress metadata are
   // internal implementation details, not transcript entries.
   if (
+    type === "session" ||
     type === "response" ||
     type === "extension_ui_request" ||
     type === "extension_ui_response" ||
@@ -79,15 +123,7 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
     if (messages && messages.length > 0) {
       const lastMessage = messages[messages.length - 1];
       if (lastMessage?.role === "assistant") {
-        const content = lastMessage.content as string | Array<{ type: string; text?: string; thinking?: string }>;
-        const { text, thinking } = extractTextContent(content);
-        
-        if (thinking) {
-          entries.push({ kind: "thinking", ts, text: thinking });
-        }
-        if (text) {
-          entries.push({ kind: "assistant", ts, text });
-        }
+        entries.push(...assistantSnapshot(state, lastMessage, ts));
         
         // Extract usage
         const usage = asRecord(lastMessage.usage);
@@ -125,31 +161,24 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
 
   // Turn lifecycle
   if (type === "turn_start") {
-    return []; // Skip noisy lifecycle events
+    state.textBlocks.clear();
+    state.pendingTools.clear();
+    state.finishedTools.clear();
+    return [];
   }
 
   if (type === "turn_end") {
     const message = asRecord(parsed.message);
     const toolResults = parsed.toolResults as Array<Record<string, unknown>> | undefined;
     
-    const entries: TranscriptEntry[] = [];
-    
-    if (message) {
-      const content = message.content as string | Array<{ type: string; text?: string; thinking?: string }>;
-      const { text, thinking } = extractTextContent(content);
-      
-      if (thinking) {
-        entries.push({ kind: "thinking", ts, text: thinking });
-      }
-      if (text) {
-        entries.push({ kind: "assistant", ts, text });
-      }
-    }
-    
+    const entries = message ? assistantSnapshot(state, message, ts) : [];
+
     // Process tool results - match with pending tool calls
     if (toolResults) {
       for (const tr of toolResults) {
         const toolCallId = asString(tr.toolCallId, `tool-${Date.now()}`);
+        if (state.finishedTools.has(toolCallId)) continue;
+        state.finishedTools.add(toolCallId);
         const content = tr.content;
         const isError = tr.isError === true;
         
@@ -165,8 +194,7 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
         }
         
         // Get tool name from pending calls if available
-        const pendingCall = pendingToolCalls.get(toolCallId);
-        const toolName = asString(tr.toolName, pendingCall?.toolName || "tool");
+        const toolName = asString(tr.toolName, state.pendingTools.get(toolCallId) ?? "tool");
         
         entries.push({
           kind: "tool_result",
@@ -178,79 +206,36 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
         });
         
         // Clean up pending call
-        pendingToolCalls.delete(toolCallId);
+        state.pendingTools.delete(toolCallId);
       }
     }
     
     return entries;
   }
 
-  // Message streaming
   if (type === "message_start") {
+    if (asRecord(parsed.message)?.role === "assistant") state.textBlocks.clear();
     return [];
   }
 
   if (type === "message_update") {
-    const assistantEvent = asRecord(parsed.assistantMessageEvent);
-    if (assistantEvent) {
-      const msgType = asString(assistantEvent.type);
-      
-      // Handle thinking deltas
-      if (msgType === "thinking_delta") {
-        const delta = asString(assistantEvent.delta);
-        if (delta) {
-          return [{ kind: "thinking", ts, text: delta, delta: true }];
-        }
-      }
-      
-      // Handle text deltas
-      if (msgType === "text_delta") {
-        const delta = asString(assistantEvent.delta);
-        if (delta) {
-          return [{ kind: "assistant", ts, text: delta, delta: true }];
-        }
-      }
-      
-      // Handle thinking end - emit full thinking block
-      if (msgType === "thinking_end") {
-        const content = asString(assistantEvent.content);
-        if (content) {
-          return [{ kind: "thinking", ts, text: content }];
-        }
-      }
-      
-      // Handle text end - emit full text block
-      if (msgType === "text_end") {
-        const content = asString(assistantEvent.content);
-        if (content) {
-          return [{ kind: "assistant", ts, text: content }];
-        }
-      }
-    }
-    return [];
+    const update = asRecord(parsed.assistantMessageEvent);
+    if (!update) return [];
+    const eventType = asString(update.type);
+    if (!/^(thinking|text)_(delta|end)$/.test(eventType)) return [];
+    const kind = eventType.startsWith("thinking_") ? "thinking" : "assistant";
+    const index = typeof update.contentIndex === "number" ? update.contentIndex : "legacy";
+    if (eventType.endsWith("_end")) return appendSnapshot(state, index, kind, asString(update.content), ts);
+    const text = asString(update.delta);
+    if (!text) return [];
+    const key = kind + ":" + index;
+    state.textBlocks.set(key, (state.textBlocks.get(key) ?? "") + text);
+    return [{ kind, ts, text, delta: true }];
   }
 
   if (type === "message_end") {
     const message = asRecord(parsed.message);
-    if (message) {
-      const content = message.content as string | Array<{ type: string; text?: string; thinking?: string }>;
-      const { text, thinking } = extractTextContent(content);
-      
-      const entries: TranscriptEntry[] = [];
-      
-      // Emit final thinking block if present
-      if (thinking) {
-        entries.push({ kind: "thinking", ts, text: thinking });
-      }
-      
-      // Emit final text block if present
-      if (text) {
-        entries.push({ kind: "assistant", ts, text });
-      }
-      
-      return entries;
-    }
-    return [];
+    return message ? assistantSnapshot(state, message, ts) : [];
   }
 
   // Tool execution
@@ -260,7 +245,7 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
     const args = parsed.args;
     
     // Track this tool call for later matching
-    pendingToolCalls.set(toolCallId, { toolName, args });
+    state.pendingTools.set(toolCallId, toolName);
     
     return [{
       kind: "tool_call",
@@ -277,7 +262,9 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
 
   if (type === "tool_execution_end") {
     const toolCallId = asString(parsed.toolCallId, `tool-${Date.now()}`);
-    const toolName = asString(parsed.toolName, "tool");
+    if (state.finishedTools.has(toolCallId)) return [];
+    state.finishedTools.add(toolCallId);
+    const toolName = asString(parsed.toolName, state.pendingTools.get(toolCallId) ?? "tool");
     const result = parsed.result;
     const isError = parsed.isError === true;
     
@@ -301,7 +288,7 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
     }
     
     // Clean up pending call
-    pendingToolCalls.delete(toolCallId);
+    state.pendingTools.delete(toolCallId);
     
     return [{
       kind: "tool_result",

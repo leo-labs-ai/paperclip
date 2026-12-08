@@ -5,7 +5,7 @@ import {
   resolvePiStdoutLogMode,
   type PiStdoutLogMode,
 } from "./stdout-compaction.js";
-import { parsePiStdoutLine, resetParserState } from "../ui/parse-stdout.js";
+import { createPiStdoutParser, parsePiStdoutLine } from "../ui/parse-stdout.js";
 
 function messageUpdate(delta: string, cumulativeText: string) {
   return JSON.stringify({
@@ -342,10 +342,43 @@ describe("replay through Paperclip parsers", () => {
 
   it("compact produces identical full UI transcript entries", () => {
     const render = (lines: string[]) => {
-      resetParserState();
-      return lines.flatMap((line) => parsePiStdoutLine(line, "2026-07-24T00:00:00Z"));
+      const parser = createPiStdoutParser();
+      return lines.flatMap((line) => parser.parseLine(line, "2026-07-24T00:00:00Z"));
     };
     expect(render(filterTranscript(raw, "compact"))).toEqual(render(raw));
+  });
+
+  it("renders streamed and fallback text once, and settles each tool once", () => {
+    const { parseLine } = createPiStdoutParser();
+    const lines = buildTranscript().filter((line) => {
+      const event = JSON.parse(line);
+      // Older or incomplete logs can lack the individual completion event.
+      return event.assistantMessageEvent?.type !== "text_end";
+    });
+    const entries = lines.flatMap((line) => parseLine(line, "2026-07-24T00:00:00Z"));
+
+    expect(entries.flatMap((entry) => entry.kind === "assistant" ? [entry.text] : []).join("")).toBe("Hello world!");
+    expect(entries.flatMap((entry) => entry.kind === "thinking" ? [entry.text] : []).join("")).toBe(
+      "I should inspect the workspace.The directory contains two files.",
+    );
+    expect(entries.filter((entry) => entry.kind === "tool_result")).toEqual([
+      expect.objectContaining({ toolUseId: "tc-1", content: "file1\nfile2" }),
+    ]);
+    expect(entries.filter((entry) => entry.kind === "result")).toHaveLength(1);
+  });
+
+  it("uses turn snapshots when message and tool lifecycle entries are missing", () => {
+    const { parseLine } = createPiStdoutParser();
+    const ts = "2026-07-24T00:00:00Z";
+    const turn = {
+      type: "turn_end",
+      message: { role: "assistant", content: [{ type: "text", text: "Snapshot reply" }] },
+      toolResults: [{ toolCallId: "tc-1", toolName: "bash", content: "output", isError: false }],
+    };
+    expect(parseLine(JSON.stringify(turn), ts)).toEqual([
+      { kind: "assistant", ts, text: "Snapshot reply", delta: true },
+      { kind: "tool_result", ts, toolUseId: "tc-1", toolName: "bash", content: "output", isError: false },
+    ]);
   });
 
   it("Paperclip progress events stay out of the UI transcript", () => {
