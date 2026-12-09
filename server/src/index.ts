@@ -14,6 +14,8 @@ import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime
 import { attentionRetentionService, registerAttentionRetentionWork } from "./services/attention-retention.js";
 import { registerRoutineExecutionStatusWork } from "./services/routine-execution-status-work.js";
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
+import { runDispositionOutboxService } from "./services/run-disposition-outbox.js";
+import { registerRunDispositionOutboxWork } from "./services/run-disposition-outbox-work.js";
 import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation-work.js";
 import { registerNativeHarnessBackupExpirationWork } from "./services/native-runtime/native-harness-backup-expiration-work.js";
 import { registerGitHubConnectionEventWork, registerGitHubConnectionContinuityWork } from "./services/github-connection-work.js";
@@ -2124,6 +2126,8 @@ async function startServerWithDatabaseTeardown(
     };
 
     const startHeartbeatScheduler = () => {
+      trackHeartbeatSchedulerWork(registerRunDispositionOutboxWork(deliveryWork, runDispositionOutboxService(db as any),
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
       if (isCloudManagedInstance()) {
         const status = registerRoutineExecutionStatusWork(deliveryWork, routineExecutionStatusService(db as any),
           () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);

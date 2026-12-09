@@ -35,10 +35,10 @@ export const SUCCESSFUL_RUN_HANDOFF_OPTIONS = [
   "delegate_or_continue_from_checkpoint",
 ] as const;
 
-// Routine execution issues stay `in_progress` between cron fires by design — one
-// open issue is coalesced across dispatches (see issues_open_routine_execution_uq).
-// Their disposition is owned by the routine lifecycle, not by the missing-disposition
-// handoff, so a successful routine run must not be treated as a missing next step.
+// A succeeded routine run does not need a corrective wake to choose a next
+// step: the routine execution issue exists for that one run. The handoff
+// instead settles the issue to done through the run disposition outbox, after
+// the same guards that protect other issues from a premature close.
 const ROUTINE_EXECUTION_ORIGIN_KIND = "routine_execution";
 
 const PRODUCTIVE_SUCCESS_LIVENESS_STATES = new Set<RunLivenessState>([
@@ -119,6 +119,10 @@ export function noticeMetadataReferencesRecoveryAction(
 }
 
 export type SuccessfulRunHandoffDecision =
+  | {
+      kind: "settle_routine_execution";
+      targetStatus: "done";
+    }
   | {
       kind: "enqueue";
       targetAgentId: string;
@@ -499,9 +503,7 @@ export function decideSuccessfulRunHandoff(input: {
     return { kind: "skip", reason: "missing issue comment retry owns the next action" };
   }
   if (!issue) return { kind: "skip", reason: "issue not found" };
-  if (issue.originKind === ROUTINE_EXECUTION_ORIGIN_KIND) {
-    return { kind: "skip", reason: "routine execution owns its own disposition" };
-  }
+  const routineExecution = issue.originKind === ROUTINE_EXECUTION_ORIGIN_KIND;
   if (!agent) return { kind: "skip", reason: "agent not found" };
   if (issue.companyId !== run.companyId || agent.companyId !== run.companyId) {
     return { kind: "skip", reason: "company scope mismatch" };
@@ -522,7 +524,7 @@ export function decideSuccessfulRunHandoff(input: {
   if (input.hasActiveRoutineContinuation) {
     return { kind: "skip", reason: "active routine continuation owns the next action" };
   }
-  if (!isProductiveSuccessfulRun(input)) {
+  if (!routineExecution && !isProductiveSuccessfulRun(input)) {
     return { kind: "skip", reason: "successful run did not produce handoff-relevant progress" };
   }
   if (input.hasActiveExecutionPath) return { kind: "skip", reason: "issue already has an active execution path" };
@@ -534,6 +536,9 @@ export function decideSuccessfulRunHandoff(input: {
   if (input.hasExplicitBlockerPath) return { kind: "skip", reason: "explicit blocker path owns the next action" };
   if (input.hasOpenRecoveryIssue) return { kind: "skip", reason: "open recovery issue owns the ambiguity" };
   if (input.hasPauseHold) return { kind: "skip", reason: "issue is under an active pause hold" };
+  // A routine execution issue has no next step to ask the agent for. Once the
+  // guards above pass, the finished run means the issue is done.
+  if (routineExecution) return { kind: "settle_routine_execution", targetStatus: "done" };
   if (input.budgetBlocked) return { kind: "skip", reason: "budget hard stop blocks corrective wake" };
   if (input.idempotentWakeExists) {
     return { kind: "skip", reason: "corrective handoff wake already exists for this source run" };

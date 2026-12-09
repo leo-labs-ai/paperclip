@@ -420,15 +420,36 @@ describe("successful run handoff decision", () => {
     });
   });
 
-  it("does not queue for routine execution issues left in_progress between fires", () => {
-    // A successful orphan-check routine run left its coalesced routine_execution
-    // issue in `in_progress`, and the handoff wrongly treated that steady state
-    // as a missing disposition -> blocked + recovery loop.
-    expect(decide({
-      issue: { ...issue, originKind: "routine_execution" } as any,
-    })).toEqual({
-      kind: "skip",
-      reason: "routine execution owns its own disposition",
+  describe("routine execution issues", () => {
+    const routineIssue = { ...issue, originKind: "routine_execution" } as any;
+
+    it("settles an in_progress routine execution issue instead of asking for a next step", () => {
+      expect(decide({ issue: routineIssue })).toEqual({ kind: "settle_routine_execution", targetStatus: "done" });
+    });
+
+    it("settles even when the run reported no handoff-relevant progress", () => {
+      expect(decide({ issue: routineIssue, livenessState: null, detectedProgressSummary: null }))
+        .toEqual({ kind: "settle_routine_execution", targetStatus: "done" });
+    });
+
+    it.each([
+      ["hasActiveExecutionPath", "issue already has an active execution path"],
+      ["hasQueuedWake", "issue already has a queued or deferred wake"],
+      ["hasPendingInteractionOrApproval", "pending interaction or approval owns the next action"],
+      ["hasPersistedMonitor", "persisted issue monitor owns the next action"],
+      ["hasExplicitBlockerPath", "explicit blocker path owns the next action"],
+      ["hasOpenRecoveryIssue", "open recovery issue owns the ambiguity"],
+      ["hasPauseHold", "issue is under an active pause hold"],
+      ["hasActiveRoutineContinuation", "active routine continuation owns the next action"],
+    ])("does not settle while %s", (flag, reason) => {
+      expect(decide({ issue: routineIssue, [flag]: true } as any)).toEqual({ kind: "skip", reason });
+    });
+
+    it("leaves a routine execution issue alone when it is not in_progress", () => {
+      expect(decide({ issue: { ...routineIssue, status: "blocked" } })).toEqual({
+        kind: "skip",
+        reason: "issue status blocked is a valid disposition",
+      });
     });
   });
 

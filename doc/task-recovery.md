@@ -263,6 +263,25 @@ because old files need maintenance.
 waiting-for-Retry and unresolved-source counts for protected diagnostics.
 Adoption alone is not proof that files were recovered.
 
+## Routine execution disposition
+
+A routine execution issue exists for one run. When that run succeeds and the issue is still `in_progress`, the successful-run handoff does not ask the agent for a next step. It records a row in `run_disposition_outbox` and tries to move the issue to `done` at once. The same guards that protect other issues apply first: an active execution path, a queued wake, a pending interaction or approval, a monitor, a blocker, an open recovery issue, a pause hold, or a routine continuation each leave the issue alone.
+
+A failed write stays in the outbox. A worker on the `run-disposition-outbox` delivery queue retries it at 5s, 15s, 1m, 5m, 15m, then doubling to a 1h cap, each with 20 percent jitter. A claim lease keeps one attempt in flight per row. The write is "ensure terminal": a row for an issue that is already `done` or `cancelled` is resolved with no write, no comment and no status change. An issue that moved to `blocked` or `in_review` is left as it is.
+
+| Outcome | State | Alert |
+|---|---|---|
+| Write succeeded, or issue already terminal | `resolved` | none |
+| 5xx, network error, 408, 425, 429 | `open`, retried | none until give-up |
+| Other 4xx (for example a blocker conflict) | `needs_attention` | at once, with `last_error` |
+| Still failing 24h after the row was created | `given_up` | board-owned, with `last_error` |
+
+A second part needs no outbox row. A sweep runs at start and then every 15 minutes. It alerts once when a routine execution issue is still `todo` or `in_progress`, its latest run ended, and more than one routine period has passed. The period is the shortest gap between fires of the routine's enabled schedule triggers. A routine with no schedule trigger waits 6 hours. This catches a process that died before it wrote a row, and runs that did not succeed. Issues with an open outbox row are skipped, because the worker still owns them.
+
+An alert is an `issue_recovery_actions` row of kind `missing_disposition` with cause `routine_execution_stale`, `routine_disposition_refused` or `routine_disposition_given_up`, plus a system comment. The routine's responsible user owns the first two. The board owns a give-up. The row is attention-visible, and one issue never gets a second stale alert.
+
+Set `PAPERCLIP_RUN_DISPOSITION_OUTBOX_ENABLED=false` to stop new rows. The worker still drains existing rows and the sweep still alerts.
+
 ## Local diagnostics and presentation
 
 Recovery and its durable failure evidence stay inside the stack. Exhausted
