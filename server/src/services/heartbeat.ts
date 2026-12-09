@@ -130,6 +130,7 @@ import {
   isProcessAlive,
   createHeartbeatRecovery,
   CANCELLABLE_HEARTBEAT_RUN_STATUSES,
+  HEARTBEAT_RUN_TERMINAL_STATUSES,
 } from "./heartbeat/recovery.js";
 import {
   failedPreparationOwnsBoundedRetry,
@@ -373,6 +374,7 @@ import {
   and,
   eq,
   exists,
+  gt,
   inArray,
   isNull,
   notInArray,
@@ -4588,7 +4590,6 @@ export function heartbeatService(
 
   async function agentInvocationStopBlocker(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
     await cancelInvocationsForAgentsInternal(agentIds, reason, options);
-    const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
     const leasesToRelease = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
       .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))
       .where(and(inArray(heartbeatRuns.agentId, agentIds),
@@ -4598,6 +4599,22 @@ export function heartbeatService(
           and (${options.trigger ?? null}::text is null
             or coalesce(${environmentLeases.metadata}->'releaseDeferral'->'triggers', '[]'::jsonb) ? ${options.trigger ?? ""}::text))`));
     const needsRelease = new Set(leasesToRelease.map(lease => lease.runId));
+    // Load only runs the loop below can act on: not terminal, executing in this
+    // process, holding a live controller lease, or owning a lease to release.
+    // Every other row (terminal, no lease) is a no-op there, and loading the
+    // full history of a busy agent each lifecycle pass exhausted the heap (#187).
+    // Rows are fetched whole only for the few that qualify.
+    const localRunIds = [...new Set([...runningProcesses.keys(), ...activeRunExecutions, ...adapterExecutionControls.keys(),
+      ...processRunCancellationSettlements.keys(), ...needsRelease])]
+      .filter((id): id is string => typeof id === "string");
+    const runs = await db.select().from(heartbeatRuns).where(and(
+      inArray(heartbeatRuns.agentId, agentIds),
+      or(
+        notInArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+        gt(heartbeatRuns.controllerLeaseExpiresAt, new Date()),
+        localRunIds.length ? inArray(heartbeatRuns.id, localRunIds) : undefined,
+      ),
+    ));
     let blocker: string | null = null;
     for (const run of runs) {
       const runBlocker = !isHeartbeatRunTerminalStatus(run.status) ? "run_not_terminal"
