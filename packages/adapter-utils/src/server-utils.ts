@@ -4873,6 +4873,39 @@ export async function ensureCommandResolvable(
   throw new Error(`Command not found in PATH: "${command}"`);
 }
 
+/**
+ * Linux rejects any single argv string longer than MAX_ARG_STRLEN (32 pages,
+ * 128 KiB) with E2BIG, and the failure is permanent for that input: retrying
+ * the same prompt can never succeed. Adapters that pass a prompt inline must
+ * keep it under this bound (or use stdin / a file); this guard turns an
+ * oversized argument into an immediate, named error instead of a late
+ * "spawn E2BIG".
+ */
+export const MAX_ARGV_STRING_BYTES = 128 * 1024;
+
+export function findOversizedArgvEntry(
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): { index: number; bytes: number } | null {
+  if (platform !== "linux") return null;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+    // UTF-8 is at most 4 bytes per UTF-16 unit; skip the exact count for short strings.
+    if (arg.length * 4 < MAX_ARGV_STRING_BYTES) continue;
+    const bytes = Buffer.byteLength(arg, "utf8");
+    if (bytes >= MAX_ARGV_STRING_BYTES) return { index, bytes };
+  }
+  return null;
+}
+
+export function describeOversizedArgvEntry(command: string, entry: { index: number; bytes: number }): string {
+  return (
+    `Failed to start command "${command}": spawn E2BIG (argument list too long). ` +
+    `Argument ${entry.index} is ${entry.bytes} bytes; Linux allows at most ${MAX_ARGV_STRING_BYTES - 1} bytes per argument. ` +
+    "Pass the prompt over stdin or a file instead of inline. Retrying the same input will fail the same way."
+  );
+}
+
 export async function runChildProcess(
   runId: string,
   command: string,
@@ -4898,6 +4931,10 @@ export async function runChildProcess(
   const onLogError =
     opts.onLogError ??
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
+  if (!opts.remoteExecution) {
+    const oversized = findOversizedArgvEntry(args);
+    if (oversized) return Promise.reject(new Error(describeOversizedArgvEntry(command, oversized)));
+  }
   return new Promise<RunProcessResult>((resolve, reject) => {
     const rawMerged: NodeJS.ProcessEnv = {
       ...sanitizeInheritedPaperclipEnv(process.env),
