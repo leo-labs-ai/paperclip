@@ -54,6 +54,7 @@ import {
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   sanitizeInheritedPaperclipEnv,
+  EXECUTION_CONTINUATION_MESSAGES_MAX_BYTES,
 } from "@paperclipai/adapter-utils/server-utils";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import {
@@ -757,6 +758,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           resumedSession: attemptResumedSession,
           includeCommunicationGuidance: false,
           includeExecutionContract: systemOwnsDefaultPolicy ? false : undefined,
+          maxContinuationMessagesBytes: EXECUTION_CONTINUATION_MESSAGES_MAX_BYTES,
         });
         const attemptBootstrapPrompt = !attemptResumedSession && bootstrapPromptTemplate.trim().length > 0
           ? renderTemplate(bootstrapPromptTemplate, templateData).trim()

@@ -54,6 +54,7 @@ import {
   isPaperclipRecoveryWakePayload,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
+  EXECUTION_CONTINUATION_MESSAGES_MAX_BYTES,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GEMINI_LOCAL_MODEL, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
@@ -567,6 +568,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const { taskContextNote, wakePrompt } = selectPaperclipPromptSections(context, {
         resumedSession,
         includeCommunicationGuidance: false,
+        maxContinuationMessagesBytes: EXECUTION_CONTINUATION_MESSAGES_MAX_BYTES,
       });
       const shouldUseResumeDeltaPrompt = resumedSession && wakePrompt.length > 0;
       const renderedPrompt = shouldUseResumeDeltaPrompt || isPaperclipRecoveryWakePayload(context.paperclipWake)
