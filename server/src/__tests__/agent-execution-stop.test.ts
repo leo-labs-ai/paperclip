@@ -7,7 +7,7 @@ import {
   heartbeatRuns,
   type Db,
 } from "@paperclipai/db";
-import { agentExecutionStopBlocker } from "../services/agent-execution-stop.js";
+import { agentExecutionStopBlocker, UNPROVEN_STOP_GRACE_MS } from "../services/agent-execution-stop.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -74,10 +74,11 @@ describeEmbeddedPostgres("agentExecutionStopBlocker", () => {
     expect(blocker).toBeNull();
   });
 
-  it("still blocks on post-boot cancelled legacy runs without cancellation acknowledgement", async () => {
+  it("still blocks on recent post-boot cancelled legacy runs without cancellation acknowledgement", async () => {
     const agent = await createAgent("Legacy PostBoot");
     const bootAt = new Date("2026-12-04T10:00:00Z");
-    const postBootFinishedAt = new Date("2026-12-04T10:05:00Z");
+    const now = new Date("2026-12-04T10:05:00Z");
+    const postBootFinishedAt = new Date(now.getTime() - 60_000);
     await db.insert(heartbeatRuns).values({
       companyId,
       agentId: agent.id,
@@ -92,8 +93,48 @@ describeEmbeddedPostgres("agentExecutionStopBlocker", () => {
       resultJson: {},
     });
 
-    const blocker = await agentExecutionStopBlocker(db, [agent.id], { bootAt });
+    const blocker = await agentExecutionStopBlocker(db, [agent.id], { bootAt, now });
     expect(blocker).toBe("legacy_stop_unproven");
+  });
+
+  it.each(["legacy", "native"] as const)(
+    "treats a %s run cancelled longer ago than the grace window as stopped even when the server booted earlier (#187)",
+    async runtimeMode => {
+      const agent = await createAgent(`Old post-boot ${runtimeMode}`);
+      const bootAt = new Date("2026-11-01T00:00:00Z");
+      const now = new Date("2026-12-04T10:00:00Z");
+      const finishedAt = new Date(now.getTime() - UNPROVEN_STOP_GRACE_MS - 60_000);
+      await db.insert(heartbeatRuns).values({
+        companyId,
+        agentId: agent.id,
+        status: "cancelled",
+        invocationSource: "on_demand",
+        runtimeMode,
+        executionStage: "running",
+        startedAt: new Date(finishedAt.getTime() - 60_000),
+        finishedAt,
+        processPid: null,
+        processGroupId: null,
+        resultJson: {},
+      });
+      expect(await agentExecutionStopBlocker(db, [agent.id], { bootAt, now })).toBeNull();
+      // The same run is still unproven while it is inside the grace window.
+      const recent = new Date(finishedAt.getTime() + 2 * 60_000);
+      expect(await agentExecutionStopBlocker(db, [agent.id], { bootAt, now: recent }))
+        .toBe(runtimeMode === "legacy" ? "legacy_stop_unproven" : "native_stop_unproven");
+    },
+  );
+
+  it("does not let an old cancelled run hide one that was cancelled just now", async () => {
+    const agent = await createAgent("Old and new");
+    const bootAt = new Date("2026-11-01T00:00:00Z");
+    const now = new Date("2026-12-04T10:00:00Z");
+    const base = { companyId, agentId: agent.id, status: "cancelled", invocationSource: "on_demand",
+      runtimeMode: "legacy" as const, executionStage: "running", processPid: null, processGroupId: null, resultJson: {} };
+    await db.insert(heartbeatRuns).values({ ...base, startedAt: new Date("2026-09-14T08:00:00Z"), finishedAt: new Date("2026-09-14T08:01:00Z") });
+    expect(await agentExecutionStopBlocker(db, [agent.id], { bootAt, now })).toBeNull();
+    await db.insert(heartbeatRuns).values({ ...base, startedAt: new Date(now.getTime() - 120_000), finishedAt: new Date(now.getTime() - 30_000) });
+    expect(await agentExecutionStopBlocker(db, [agent.id], { bootAt, now })).toBe("legacy_stop_unproven");
   });
 
   it("fast-fails on non-terminal runs", async () => {

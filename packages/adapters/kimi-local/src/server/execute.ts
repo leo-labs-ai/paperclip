@@ -46,6 +46,7 @@ import {
   isPaperclipRecoveryWakePayload,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
+  EXECUTION_CONTINUATION_MESSAGES_MAX_BYTES,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   SANDBOX_INSTALL_COMMAND,
@@ -550,6 +551,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const attemptSections = selectPaperclipPromptSections(context, {
         resumedSession: Boolean(resumeSessionId),
         includeCommunicationGuidance: false,
+        maxContinuationMessagesBytes: EXECUTION_CONTINUATION_MESSAGES_MAX_BYTES,
       });
       const attemptBootstrapPrompt = !resumeSessionId && bootstrapPromptTemplate.trim().length > 0
         ? renderTemplate(bootstrapPromptTemplate, templateData).trim()

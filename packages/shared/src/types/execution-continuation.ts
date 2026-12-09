@@ -28,6 +28,8 @@ export interface ExecutionContinuationEnvelope {
     deleted: boolean;
     sourceTrust: unknown;
   }>;
+  /** Oldest messages left out of a rendered prompt to keep it under the argv limit. */
+  omittedEarlierMessages?: number;
   /** Only direct human resolutions, projected from server-owned resolver columns. */
   humanResponses?: Array<{
     id: string;
@@ -47,6 +49,8 @@ export interface ExecutionContinuationEnvelope {
   resumeDelta?: {
     baseRunId: string;
     messages: ExecutionContinuationEnvelope["messages"];
+    /** Oldest delta messages left out of a rendered prompt to keep it under the argv limit. */
+    omittedEarlierMessages?: number;
   };
   recoveryOutcomes?: Array<{ recoveryActionId: string; decision: unknown }>;
   completedWork: string | null;

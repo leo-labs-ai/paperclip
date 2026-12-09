@@ -48,6 +48,7 @@ import {
   refreshPaperclipWorkspaceEnvForExecution,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
+  EXECUTION_CONTINUATION_MESSAGES_MAX_BYTES,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
@@ -595,6 +596,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       const attemptSections = selectPaperclipPromptSections(context, {
         resumedSession: Boolean(resumeSessionId),
         includeCommunicationGuidance: false,
+        maxContinuationMessagesBytes: EXECUTION_CONTINUATION_MESSAGES_MAX_BYTES,
       });
       const attemptWakePrompt = attemptSections.wakePrompt;
       const attemptRenderedPrompt = Boolean(resumeSessionId) && attemptWakePrompt.length > 0

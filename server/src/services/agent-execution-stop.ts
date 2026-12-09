@@ -10,10 +10,19 @@ import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"] as const;
 const SERVER_BOOT_AT = new Date();
 const HOT_RESTART_PID_GRACE_MS = 60 * 60_000;
+/**
+ * A cancelled run with no process id and no live lease can only be waiting on
+ * stop proof for a short while after it was cancelled. Once it finished longer
+ * ago than this, it counts as stopped: otherwise months-old cancelled legacy
+ * runs held an agent in `pausing` forever (#187).
+ */
+export const UNPROVEN_STOP_GRACE_MS = 15 * 60_000;
 
 export type AgentExecutionStopOptions = {
   /** Overrides server boot cutoff for deterministic tests. */
   bootAt?: Date;
+  /** Overrides the current time for deterministic tests. */
+  now?: Date;
 };
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
@@ -31,9 +40,11 @@ export async function agentExecutionStopBlocker(
   options?: AgentExecutionStopOptions,
 ): Promise<string | null> {
   if (!agentIds.length) return null;
-  const now = new Date();
+  const now = options?.now ?? new Date();
   const bootAt = options?.bootAt ?? SERVER_BOOT_AT;
   const pidCutoff = new Date(bootAt.getTime() - HOT_RESTART_PID_GRACE_MS);
+  // Cancelled runs that finished before this have no stop proof left to wait for.
+  const unprovenStopCutoff = new Date(Math.max(bootAt.getTime(), now.getTime() - UNPROVEN_STOP_GRACE_MS));
 
   // Fast fail: any non-terminal run immediately blocks stopping without loading
   // historical runs, leases, or finalization records.
@@ -160,7 +171,7 @@ export async function agentExecutionStopBlocker(
       isNotNull(heartbeatRuns.startedAt),
       isNull(heartbeatRuns.processPid),
       isNull(heartbeatRuns.processGroupId),
-      or(isNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, bootAt)),
+      or(isNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, unprovenStopCutoff)),
       or(
         eq(heartbeatRuns.runtimeMode, "native"),
         and(
@@ -223,7 +234,7 @@ export async function agentExecutionStopBlocker(
     }
     if (processAlive || groupAlive) return "run_process_alive";
     if (run.status !== "cancelled" || !run.startedAt) continue;
-    if (run.finishedAt && run.finishedAt < bootAt && !run.processPid && !run.processGroupId) continue;
+    if (run.finishedAt && run.finishedAt < unprovenStopCutoff && !run.processPid && !run.processGroupId) continue;
 
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId) {
       if (await hasNativeLocalProcessStop(db, run.companyId, run.id)) continue;

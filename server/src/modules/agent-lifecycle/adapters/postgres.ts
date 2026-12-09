@@ -13,10 +13,18 @@ export function assertRootDatabase(db: Db) {
 type LifecycleRow = typeof agents.$inferSelect;
 
 const LIFECYCLE_PENDING_BASE_MS = 2_000;
-const LIFECYCLE_PENDING_MAX_MS = 60_000;
+/** Longest wait between passes of a host step that stays pending (#187). */
+export const LIFECYCLE_PENDING_MAX_MS = 15 * 60_000;
+/** Pending passes after which the operation shows an error and asks for attention. */
+export const LIFECYCLE_PENDING_ATTENTION_PASSES = 12;
 
 export function lifecyclePendingRetryDelayMs(passes: number) {
   return Math.min(LIFECYCLE_PENDING_MAX_MS, LIFECYCLE_PENDING_BASE_MS * 2 ** Math.max(0, passes - 1));
+}
+
+/** Shown on the agent once a stop has stayed blocked for LIFECYCLE_PENDING_ATTENTION_PASSES passes. */
+export function lifecyclePendingAttentionMessage(reason: string, passes: number) {
+  return `Still waiting after ${passes} checks: ${reason}. Paperclip keeps checking about every ${LIFECYCLE_PENDING_MAX_MS / 60_000} minutes; this needs attention if it does not clear.`;
 }
 type ChangeOptions = { version?: number; owner?: string; reason?: string };
 
@@ -295,9 +303,14 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       }
       const previousPasses = (agent.lifecycleOperation as { pendingPasses?: unknown } | null)?.pendingPasses;
       const pendingPasses = options?.pendingReason ? (typeof previousPasses === "number" ? previousPasses : 0) + 1 : undefined;
+      // A stop that stays blocked keeps backing off, then surfaces as an error the
+      // person can see and retry, instead of looking like it is still progressing.
+      if (!error && options?.pendingReason && pendingPasses && pendingPasses >= LIFECYCLE_PENDING_ATTENTION_PASSES) {
+        error = lifecyclePendingAttentionMessage(options.pendingReason, pendingPasses);
+      }
       const retry: Partial<AgentLifecycleOperation> = options?.retryRequired && ["verifying", "resuming"].includes(agent.lifecycleState)
         ? { retryRequired: true }
-        : { retryAt: new Date(now.getTime() + (error ? 60_000 : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : 2_000)).toISOString() };
+        : { retryAt: new Date(now.getTime() + (pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : error ? 60_000 : 2_000)).toISOString() };
       if (options?.pendingReason && pendingPasses) Object.assign(retry, { pendingReason: options.pendingReason, pendingPasses });
       if (options?.verificationFailures !== undefined && agent.lifecycleState === "verifying") {
         retry.verificationFailures = options.verificationFailures;
