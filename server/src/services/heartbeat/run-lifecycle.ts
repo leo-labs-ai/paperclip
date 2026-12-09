@@ -228,6 +228,7 @@ import type { budgetService, BudgetServiceHooks } from "../budgets.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
 import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
 import { runDispositionOutboxEnabled, runDispositionOutboxService } from "../run-disposition-outbox.js";
+import { notifyRunDispositionStaleCheck } from "../run-disposition-outbox-notifications.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -1138,6 +1139,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
       const runIssueId = previous ? previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
       if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyTerminalWorkspaceWork(tx, `issue:${runIssueId}`);
+      if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyRunDispositionStaleCheck(tx, runIssueId, previous.companyId);
       await notifyExecutionRunWork(tx, previous ? { companyId: previous.companyId, runId: previous.id,
         issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined } : undefined);
       if (previous) await notifyChatRunMilestones(tx, { companyId: previous.companyId, runId: previous.id,

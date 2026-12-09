@@ -1,7 +1,6 @@
 import { installDatabaseWorkSignals } from "../../../packages/db/src/work-signals.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
-import { STALE_EXECUTION_SWEEP_INTERVAL_MS } from "../services/run-disposition-outbox.js";
 import { registerRunDispositionOutboxWork } from "../services/run-disposition-outbox-work.js";
 
 let coordinator: ReturnType<typeof createDeliveryWorkCoordinator>;
@@ -14,7 +13,9 @@ function fakeService(overrides: Record<string, unknown> = {}) {
     load: vi.fn(async (_scope?: unknown, _cursor?: string) => [] as ReturnType<typeof row>[]),
     attempt: vi.fn(async (_id: string) => ({ outcome: "resolved" }) as any),
     currentRow: vi.fn(async (_id: string) => null as any),
-    sweepStaleExecutions: vi.fn(async () => ({ examined: 0, alerted: 0 })),
+    loadStaleExecutions: vi.fn(async (_scope?: unknown, _cursor?: string) =>
+      ({ rows: [] as Array<{ issueId: string; companyId: string; dueAt: Date }>, cursor: null as string | null })),
+    sweepStaleExecutions: vi.fn(async (_scope?: unknown) => ({ examined: 0, alerted: 0, nextDueAt: null as Date | null })),
     ...overrides,
   };
 }
@@ -29,15 +30,53 @@ beforeEach(() => {
 });
 afterEach(async () => { await coordinator.stop(); vi.useRealTimers(); });
 
-it("sweeps for stale executions at startup and re-arms the sweep", async () => {
+it("stays quiet after startup when nothing is open or stale", async () => {
   const service = fakeService();
   await register(service).ready;
   expect(service.load).toHaveBeenCalledExactlyOnceWith(undefined, undefined);
-  expect(service.sweepStaleExecutions).toHaveBeenCalledOnce();
-  expect(coordinator.nextWakeAt()).toBe(Date.now() + STALE_EXECUTION_SWEEP_INTERVAL_MS);
-  await vi.advanceTimersByTimeAsync(STALE_EXECUTION_SWEEP_INTERVAL_MS);
-  expect(service.sweepStaleExecutions).toHaveBeenCalledTimes(2);
+  expect(service.loadStaleExecutions).toHaveBeenCalledExactlyOnceWith(undefined, undefined);
+  expect(coordinator.nextWakeAt()).toBeNull();
+  await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
   expect(service.load).toHaveBeenCalledOnce();
+  expect(service.loadStaleExecutions).toHaveBeenCalledOnce();
+  expect(service.sweepStaleExecutions).not.toHaveBeenCalled();
+  expect(errors).toEqual([]);
+});
+
+it("checks a stale candidate at its due time, follows the next due time, then stops", async () => {
+  const due = new Date(Date.now() + 60 * 60_000);
+  const later = new Date(Date.now() + 3 * 60 * 60_000);
+  const service = fakeService({
+    loadStaleExecutions: vi.fn(async () => ({ rows: [{ issueId: "issue", companyId: "company", dueAt: due }], cursor: null })),
+    sweepStaleExecutions: vi.fn(async () => ({ examined: 1, alerted: 0, nextDueAt: null as Date | null }))
+      .mockResolvedValueOnce({ examined: 1, alerted: 0, nextDueAt: later }),
+  });
+  await register(service).ready;
+  expect(coordinator.nextWakeAt()).toBe(due.getTime());
+  await vi.advanceTimersByTimeAsync(due.getTime() - Date.now() - 1);
+  expect(service.sweepStaleExecutions).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(service.sweepStaleExecutions).toHaveBeenCalledExactlyOnceWith({ issueId: "issue", companyId: "company" });
+  await vi.advanceTimersByTimeAsync(later.getTime() - Date.now());
+  expect(service.sweepStaleExecutions).toHaveBeenCalledTimes(2);
+  expect(coordinator.nextWakeAt()).toBeNull();
+  await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+  expect(service.sweepStaleExecutions).toHaveBeenCalledTimes(2);
+  expect(errors).toEqual([]);
+});
+
+it("loads only the stale candidate of an issue whose run ended", async () => {
+  const service = fakeService();
+  const work = register(service);
+  await work.ready;
+  service.loadStaleExecutions.mockResolvedValueOnce({
+    rows: [{ issueId: "issue", companyId: "company", dueAt: new Date(Date.now() + 30 * 60_000) }], cursor: null });
+  work.invalidate(JSON.stringify({ issueId: "issue", companyId: "company", stale: true }));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(service.loadStaleExecutions).toHaveBeenLastCalledWith({ issueId: "issue", companyId: "company", stale: true }, undefined);
+  expect(service.load).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(30 * 60_000);
+  expect(service.sweepStaleExecutions).toHaveBeenCalledExactlyOnceWith({ issueId: "issue", companyId: "company" });
   expect(errors).toEqual([]);
 });
 

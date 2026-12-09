@@ -269,6 +269,26 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
       expect(await service.sweepStaleExecutions()).toMatchObject({ alerted: 1 });
     });
 
+    it("reports when a waiting candidate becomes due, and checks one issue alone", async () => {
+      const waiting = await seed({ cron: "0 * * * *", runEndedAgoMs: 30 * 60_000 });
+      const other = await seed({ cron: "0 * * * *", runEndedAgoMs: 20 * 60_000 });
+      const service = runDispositionOutboxService(db, { now });
+      const dueAt = waiting.run.finishedAt!.getTime() + HOUR + 1;
+      const loaded = await service.loadStaleExecutions();
+      expect(loaded.cursor).toBeNull();
+      expect(loaded.rows.find((row) => row.issueId === waiting.issue.id)?.dueAt.getTime()).toBe(dueAt);
+      expect(loaded.rows.map((row) => row.issueId)).toContain(other.issue.id);
+      const scoped = await service.loadStaleExecutions({ issueId: waiting.issue.id, companyId: waiting.companyId });
+      expect(scoped.rows.map((row) => row.issueId)).toEqual([waiting.issue.id]);
+      const first = await service.sweepStaleExecutions({ issueId: waiting.issue.id, companyId: waiting.companyId });
+      expect(first).toMatchObject({ examined: 1, alerted: 0 });
+      expect(first.nextDueAt?.getTime()).toBe(dueAt);
+      clock = new Date(dueAt);
+      expect(await service.sweepStaleExecutions({ issueId: waiting.issue.id, companyId: waiting.companyId }))
+        .toEqual({ examined: 1, alerted: 1, nextDueAt: null });
+      expect((await service.loadStaleExecutions()).rows.map((row) => row.issueId)).toEqual([other.issue.id]);
+    });
+
     it("uses a 6 hour grace for a routine with no schedule", async () => {
       await seed({ cron: null, runEndedAgoMs: 5 * HOUR });
       const service = runDispositionOutboxService(db, { now });

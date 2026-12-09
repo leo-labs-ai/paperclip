@@ -21,10 +21,8 @@ export const DISPOSITION_GIVE_UP_AFTER_MS = 86_400_000;
 export const DISPOSITION_CLAIM_LEASE_MS = 120_000;
 /** Grace for a routine that has no schedule trigger, so no period to measure. */
 export const STALE_EXECUTION_FALLBACK_GRACE_MS = 6 * 3_600_000;
-export const STALE_EXECUTION_SWEEP_INTERVAL_MS = 15 * 60_000;
 export const RUN_DISPOSITION_OUTBOX_PAGE_SIZE = 100;
-
-const STALE_SWEEP_PAGE_SIZE = 200;
+export const STALE_SWEEP_PAGE_SIZE = 200;
 const STALE_SWEEP_MAX_PAGES = 5;
 const OPEN_EXECUTION_STATUSES = ["todo", "in_progress"] as const;
 // A 4xx normally means the write was refused and a retry cannot change that.
@@ -277,54 +275,105 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     return period ?? STALE_EXECUTION_FALLBACK_GRACE_MS;
   }
 
+  type StaleScope = { issueId?: string; companyId?: string };
+  type StaleCandidate = {
+    issueId: string; companyId: string; routineId: string | null; runId: string; runStatus: string; endedAt: Date;
+    /** The exact run end, for the keyset cursor. A Date drops microseconds. */
+    endedAtKey: string;
+  };
+  type StaleCursor = { endedAtKey: string; issueId: string };
+
   /**
-   * Leg B. A routine execution issue still open while its latest run ended more
-   * than one routine period ago gets one alert. This needs no outbox row, so it
-   * also catches a process that died before it wrote one.
+   * Open routine execution issues whose latest run ended, with no open outbox
+   * row and no earlier alert. Ordered by run end, then issue, for keyset paging.
    */
-  async function sweepStaleExecutions(): Promise<{ examined: number; alerted: number }> {
-    const now = clock();
-    const periods = new Map<string, number>();
+  async function staleCandidatePage(scope: StaleScope | undefined, cursor: StaleCursor | null) {
     const terminal = sql.join([...TERMINAL_HEARTBEAT_RUN_STATUSES].map((status) => sql`${status}`), sql`, `);
     const causes = sql.join(ROUTINE_EXECUTION_ALERT_CAUSE_LIST.map((cause) => sql`${cause}`), sql`, `);
     const statuses = sql.join(OPEN_EXECUTION_STATUSES.map((status) => sql`${status}`), sql`, `);
+    const rows = await db.execute(sql`
+      select i.id::text as "issueId", i.company_id::text as "companyId", i.origin_id as "routineId",
+        r.id::text as "runId", r.status as "runStatus", r.ended_at as "endedAt", r.ended_at::text as "endedAtKey"
+      from issues i
+      cross join lateral (
+        select hr.id, hr.status, coalesce(hr.finished_at, hr.updated_at) as ended_at
+        from heartbeat_runs hr
+        where hr.company_id = i.company_id and hr.context_snapshot ->> 'issueId' = i.id::text
+        order by hr.created_at desc limit 1
+      ) r
+      where i.origin_kind = 'routine_execution'
+        and i.status in (${statuses})
+        and i.completed_at is null and i.cancelled_at is null and i.hidden_at is null
+        and r.status in (${terminal})
+        and not exists (select 1 from run_disposition_outbox o where o.issue_id = i.id and o.state = 'open')
+        and not exists (select 1 from issue_recovery_actions a
+          where a.source_issue_id = i.id and a.cause in (${causes}))
+        ${scope?.issueId ? sql`and i.id = ${scope.issueId}::uuid` : sql``}
+        ${scope?.companyId ? sql`and i.company_id = ${scope.companyId}::uuid` : sql``}
+        ${cursor ? sql`and (r.ended_at, i.id) > (${cursor.endedAtKey}::timestamptz, ${cursor.issueId}::uuid)` : sql``}
+      order by r.ended_at, i.id limit ${STALE_SWEEP_PAGE_SIZE}`,
+    ) as unknown as Array<Omit<StaleCandidate, "endedAt"> & { endedAt: Date | string }>;
+    return rows.map((row): StaleCandidate => ({ ...row, endedAt: new Date(row.endedAt) }));
+  }
+
+  /** The period of each routine, read once per pass. */
+  function stalePeriods(now: Date) {
+    const periods = new Map<string, number>();
+    return async (row: StaleCandidate) => {
+      const key = `${row.companyId}:${row.routineId ?? ""}`;
+      let period = periods.get(key);
+      if (period === undefined) {
+        period = row.routineId ? await routinePeriodMs(row.companyId, row.routineId, now) : STALE_EXECUTION_FALLBACK_GRACE_MS;
+        periods.set(key, period);
+      }
+      return period;
+    };
+  }
+
+  /**
+   * One page of stale candidates with the time each one becomes due for an
+   * alert. The worker keeps these as deadlines, so an idle instance runs no
+   * query until a candidate is due or a run ends.
+   */
+  async function loadStaleExecutions(scope?: StaleScope, cursor?: string) {
+    const rows = await staleCandidatePage(scope, cursor ? JSON.parse(cursor) as StaleCursor : null);
+    const periodOf = stalePeriods(clock());
+    const entries: Array<{ issueId: string; companyId: string; dueAt: Date }> = [];
+    for (const row of rows) {
+      entries.push({ issueId: row.issueId, companyId: row.companyId, dueAt: new Date(row.endedAt.getTime() + await periodOf(row) + 1) });
+    }
+    const last = rows.at(-1);
+    return {
+      rows: entries,
+      cursor: rows.length < STALE_SWEEP_PAGE_SIZE || !last
+        ? null : JSON.stringify({ endedAtKey: last.endedAtKey, issueId: last.issueId } satisfies StaleCursor),
+    };
+  }
+
+  /**
+   * Leg B. A routine execution issue still open while its latest run ended more
+   * than one routine period ago gets one alert. This needs no outbox row, so it
+   * also catches a process that died before it wrote one. `nextDueAt` is when
+   * the next examined candidate that was not yet due becomes due.
+   */
+  async function sweepStaleExecutions(scope?: StaleScope): Promise<{ examined: number; alerted: number; nextDueAt: Date | null }> {
+    const now = clock();
+    const periodOf = stalePeriods(now);
     let examined = 0;
     let alerted = 0;
-    let cursor: { endedAt: Date; issueId: string } | null = null;
+    let nextDueAt: number | null = null;
+    let cursor: StaleCursor | null = null;
     for (let page = 0; page < STALE_SWEEP_MAX_PAGES; page++) {
-      const rows = await db.execute(sql`
-        select i.id::text as "issueId", i.company_id::text as "companyId", i.origin_id as "routineId",
-          r.id::text as "runId", r.status as "runStatus", r.ended_at as "endedAt"
-        from issues i
-        cross join lateral (
-          select hr.id, hr.status, coalesce(hr.finished_at, hr.updated_at) as ended_at
-          from heartbeat_runs hr
-          where hr.company_id = i.company_id and hr.context_snapshot ->> 'issueId' = i.id::text
-          order by hr.created_at desc limit 1
-        ) r
-        where i.origin_kind = 'routine_execution'
-          and i.status in (${statuses})
-          and i.completed_at is null and i.cancelled_at is null and i.hidden_at is null
-          and r.status in (${terminal})
-          and not exists (select 1 from run_disposition_outbox o where o.issue_id = i.id and o.state = 'open')
-          and not exists (select 1 from issue_recovery_actions a
-            where a.source_issue_id = i.id and a.cause in (${causes}))
-          ${cursor ? sql`and (r.ended_at, i.id) > (${cursor.endedAt.toISOString()}::timestamptz, ${cursor.issueId}::uuid)` : sql``}
-        order by r.ended_at, i.id limit ${STALE_SWEEP_PAGE_SIZE}`,
-      ) as unknown as Array<{
-        issueId: string; companyId: string; routineId: string | null; runId: string; runStatus: string; endedAt: Date | string;
-      }>;
+      const rows = await staleCandidatePage(scope, cursor);
       for (const row of rows) {
         examined += 1;
-        const endedAt = new Date(row.endedAt);
-        cursor = { endedAt, issueId: row.issueId };
-        const key = `${row.companyId}:${row.routineId ?? ""}`;
-        let period = periods.get(key);
-        if (period === undefined) {
-          period = row.routineId ? await routinePeriodMs(row.companyId, row.routineId, now) : STALE_EXECUTION_FALLBACK_GRACE_MS;
-          periods.set(key, period);
+        cursor = { endedAtKey: row.endedAtKey, issueId: row.issueId };
+        const period = await periodOf(row);
+        if (now.getTime() - row.endedAt.getTime() <= period) {
+          const dueAt = row.endedAt.getTime() + period + 1;
+          nextDueAt = nextDueAt === null ? dueAt : Math.min(nextDueAt, dueAt);
+          continue;
         }
-        if (now.getTime() - endedAt.getTime() <= period) continue;
         const result = await raiseRoutineExecutionAlert(db, {
           companyId: row.companyId,
           issueId: row.issueId,
@@ -332,7 +381,7 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
           evidence: {
             runId: row.runId,
             runStatus: row.runStatus,
-            runEndedAt: endedAt.toISOString(),
+            runEndedAt: row.endedAt.toISOString(),
             periodMs: period,
           },
         });
@@ -340,8 +389,8 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
       }
       if (rows.length < STALE_SWEEP_PAGE_SIZE) break;
     }
-    return { examined, alerted };
+    return { examined, alerted, nextDueAt: nextDueAt === null ? null : new Date(nextDueAt) };
   }
 
-  return { record, attempt, load, currentRow, sweepStaleExecutions, routinePeriodMs };
+  return { record, attempt, load, currentRow, loadStaleExecutions, sweepStaleExecutions, routinePeriodMs };
 }
