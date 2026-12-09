@@ -44,6 +44,13 @@ credentials, query strings, fragments, and wildcards are ignored. Matching is
 by exact normalized origin, so allowing one port does not allow another.
 Link-local destinations remain denied even when explicitly listed.
 
+## Pi Local Code Mode
+
+Set `PAPERCLIP_PI_LOCAL_CODEMODE=1` when the server's local `pi` command supports
+the built-in `codemode` tool. Paperclip adds it to the existing tools on local runs
+that use that command. Custom commands and remote execution targets keep their
+current tool lists. An agent's explicit tool arguments can still override the list.
+
 ## Company Deletion Toggle
 
 Company deletion is intended as a dev/debug capability and can be disabled at runtime:
