@@ -731,7 +731,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (modelId) args.push("--model", modelId);
         if (thinking) args.push("--thinking", thinking);
 
-        args.push("--tools", "read,bash,edit,write,grep,find,ls");
+        const tools = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+        if (!executionTargetIsRemote && command === "pi" && process.env.PAPERCLIP_PI_LOCAL_CODEMODE === "1") {
+          tools.push("codemode");
+        }
+        args.push("--tools", tools.join(","));
         args.push("--session", sessionFile);
         args.push("--skill", remoteSkillsDir ?? PI_AGENT_SKILLS_DIR);
 
