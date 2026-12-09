@@ -211,6 +211,24 @@ describe("heartbeat retry module callbacks", () => {
     expect(database.access).not.toHaveBeenCalled();
   });
 
+  it("does not retry a run that failed with E2BIG, and does not treat it as a spawn failure", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const retries = extracted.createHeartbeatRetries(database.db, deps);
+    for (const error of [
+      "Failed to start command \"pi\" in \"/work\": spawn E2BIG",
+      "Argument list too long",
+    ]) {
+      const failed = { ...unitRun(), status: "failed", errorCode: "adapter_failed", error } as Run;
+      await expect(retries.scheduleBoundedRetryForRun(failed, { adapterType: "pi_local" } as Agent))
+        .resolves.toMatchObject({ outcome: "not_scheduled", errorCode: "argv_too_large" });
+      expect(extracted.isArgvTooLargeFailure(failed)).toBe(true);
+    }
+    expect(database.access).not.toHaveBeenCalled();
+    expect(extracted.isArgvTooLargeFailure({ error: "read ECONNRESET", resultJson: null })).toBe(false);
+    expect(extracted.isArgvTooLargeFailure({ error: null, resultJson: { errorMessage: "spawn E2BIG" } })).toBe(true);
+  });
+
   it("decides an interaction continuation retry from a refused exact resume's refusal, not its earlier spawn failure", async () => {
     const refusal = "Plugin Runner retained session is not authorized";
     const interaction = { issueId: "issue", interactionId: "interaction-1", interactionStatus: "answered", mutation: "interaction",
@@ -386,6 +404,16 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(deps.escalatePlanApprovalResumeFailureNeedsAttention)
       .toHaveBeenCalledWith(expect.objectContaining({ attempt: 2, maxAttempts: 2, run: predecessor }));
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(3);
+  });
+
+  it("schedules a retry for a transient failure but not for E2BIG", async () => {
+    const { run, agent } = await fixture();
+    const e2big = { ...run, errorCode: "adapter_failed", error: "Failed to start command \"pi\": spawn E2BIG" };
+    expect(await boundRetries().retries.scheduleBoundedRetryForRun(e2big, agent, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "not_scheduled", errorCode: "argv_too_large" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id))).toHaveLength(0);
+    expect(await boundRetries().retries.scheduleBoundedRetryForRun({ ...run, error: "read ECONNRESET" }, agent, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "scheduled" });
   });
 
   it("a lasting outage gets at most the task's hourly cap of automatic attempts across the sweep and the transient lane", async () => {

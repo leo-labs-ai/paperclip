@@ -368,8 +368,25 @@ export function readTransientRecoveryContractFromRun(
     : null;
 }
 
+// E2BIG means one argv string exceeded the OS limit. The same input fails the
+// same way every time, so no retry lane may re-queue it (#187).
+export function isArgvTooLargeFailureMessage(value: unknown) {
+  if (typeof value !== "string") return false;
+  return /\bE2BIG\b|argument list too long/i.test(value);
+}
+
+export function isArgvTooLargeFailure(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "error" | "resultJson">,
+) {
+  const resultJson = parseObject(run.resultJson);
+  return isArgvTooLargeFailureMessage(run.error) ||
+    isArgvTooLargeFailureMessage(resultJson.errorMessage) ||
+    isArgvTooLargeFailureMessage(resultJson.message);
+}
+
 function isSpawnLikeFailureMessage(value: unknown) {
   if (typeof value !== "string") return false;
+  if (isArgvTooLargeFailureMessage(value)) return false;
   return /failed to start command|spawn\b|\bENOENT\b/i.test(value);
 }
 
@@ -515,6 +532,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       preserveWakeContext?: boolean;
     },
   ) {
+    if (isArgvTooLargeFailure(run)) {
+      return { outcome: "not_scheduled" as const,
+        reason: "The run's prompt exceeded the operating system's argument size limit (E2BIG); the same input would fail again. Shorten the task context or pass it over stdin.",
+        errorCode: "argv_too_large" as const, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    }
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {
       const children = await db.select().from(heartbeatRuns).where(and(
