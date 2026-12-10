@@ -20,6 +20,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
+import { issueService } from "../services/issues.js";
 import {
   DISPOSITION_CLAIM_LEASE_MS,
   DISPOSITION_GIVE_UP_AFTER_MS,
@@ -290,6 +291,26 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
     expect(calls).toBe(2);
   });
 
+  it("tells the worker again after a failed inline attempt, so it follows the backoff", async () => {
+    const f = await seed();
+    let wakes = 0;
+    const service = runDispositionOutboxService(db, {
+      now, random: () => 0.5, setStatus: async () => { throw refusal(503, "upstream unavailable"); },
+    });
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.runDispositionOutbox, () => { wakes += 1; });
+    try {
+      expect((await record(f, service)).outcome).toBe("retry");
+      // Once for the new row, once more for its first backoff step.
+      await vi.waitFor(() => expect(wakes).toBe(2));
+    } finally {
+      unsubscribe();
+    }
+    const [row] = await db.select().from(runDispositionOutbox);
+    expect(await service.load({ issueId: f.issue.id })).toEqual([
+      expect.objectContaining({ id: row!.id, nextAttemptAt: new Date(clock.getTime() + 5_000) }),
+    ]);
+  });
+
   describe("a retry rechecks the issue", () => {
     const failingOnce = (calls: { count: number }) => runDispositionOutboxService(db, {
       now,
@@ -320,6 +341,7 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
       expect((await record(f, service)).outcome).toBe("retry");
       const [older] = await db.insert(heartbeatRuns).values({
         companyId: f.companyId, agentId: f.agent.id, status: "succeeded", contextSnapshot: { issueId: f.issue.id },
+        createdAt: new Date(f.run.createdAt.getTime() - 60_000),
       }).returning();
       await db.update(issues).set({ checkoutRunId: older!.id }).where(eq(issues.id, f.issue.id));
       clock = new Date(clock.getTime() + 6_000);
@@ -328,18 +350,82 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
       expect(calls.count).toBe(2);
     });
 
-    it("leaves an issue someone changed after the run", async () => {
+    it("still closes after a comment on the issue", async () => {
       const f = await seed();
       const calls = { count: 0 };
       const service = failingOnce(calls);
       expect((await record(f, service)).outcome).toBe("retry");
-      await db.update(issues).set({ status: "todo", updatedAt: new Date(clock.getTime() + 1_000) })
-        .where(eq(issues.id, f.issue.id));
+      await issueService(db).addComment(f.issue.id, "Looks fine to me.", { userId: "owner-user" });
+      const [row] = await db.select().from(runDispositionOutbox);
+      expect((await issueRow(f.issue.id)).updatedAt.getTime()).toBeGreaterThan(row!.createdAt.getTime());
+      clock = new Date(clock.getTime() + 6_000);
+      expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "written" });
+      expect(calls.count).toBe(2);
+    });
+
+    it("leaves an issue a person moved back to todo", async () => {
+      const f = await seed();
+      const calls = { count: 0 };
+      const service = failingOnce(calls);
+      expect((await record(f, service)).outcome).toBe("retry");
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issue.id));
       clock = new Date(clock.getTime() + 6_000);
       const [row] = await db.select().from(runDispositionOutbox);
       expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "superseded" });
       expect(calls.count).toBe(1);
       expect((await issueRow(f.issue.id)).status).toBe("todo");
+    });
+
+    it("leaves an issue that left in_progress and came back", async () => {
+      const f = await seed();
+      const calls = { count: 0 };
+      const service = failingOnce(calls);
+      expect((await record(f, service)).outcome).toBe("retry");
+      await db.update(issues).set({ startedAt: new Date(clock.getTime() + 1_000) }).where(eq(issues.id, f.issue.id));
+      clock = new Date(clock.getTime() + 6_000);
+      const [row] = await db.select().from(runDispositionOutbox);
+      expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "superseded" });
+      expect(calls.count).toBe(1);
+    });
+
+    it("leaves the issue to a newer run, even one that already finished", async () => {
+      const f = await seed();
+      const calls = { count: 0 };
+      const service = failingOnce(calls);
+      expect((await record(f, service)).outcome).toBe("retry");
+      await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.agent.id, status: "failed", contextSnapshot: { issueId: f.issue.id },
+      });
+      clock = new Date(clock.getTime() + 6_000);
+      const [row] = await db.select().from(runDispositionOutbox);
+      expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "superseded" });
+      expect(calls.count).toBe(1);
+    });
+
+    it("keeps the stale check on the issue while its row is open, and alerts once the row is superseded", async () => {
+      const f = await seed({ cron: "0 * * * *", runEndedAgoMs: 3 * HOUR });
+      const calls = { count: 0 };
+      const service = failingOnce(calls);
+      expect((await record(f, service)).outcome).toBe("retry");
+      const [row] = await db.select().from(runDispositionOutbox);
+      // The routine period has passed, but the worker owns the row.
+      expect(await service.sweepStaleExecutions({ issueId: f.issue.id })).toMatchObject({
+        alerted: 0, nextDueAt: new Date(row!.nextAttemptAt.getTime() + DISPOSITION_CLAIM_LEASE_MS),
+      });
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issue.id));
+      clock = new Date(clock.getTime() + 6_000);
+      let wakes = 0;
+      const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.runDispositionOutbox, () => { wakes += 1; });
+      try {
+        expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "superseded" });
+        await vi.waitFor(() => expect(wakes).toBe(1));
+      } finally {
+        unsubscribe();
+      }
+      expect(await service.loadStaleExecutions({ issueId: f.issue.id })).toMatchObject({
+        rows: [{ issueId: f.issue.id, dueAt: expect.any(Date) }],
+      });
+      expect(await service.sweepStaleExecutions({ issueId: f.issue.id })).toMatchObject({ alerted: 1 });
     });
   });
 

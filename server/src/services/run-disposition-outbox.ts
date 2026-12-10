@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, lte, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lte, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues, routineTriggers, runDispositionOutbox } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
@@ -6,7 +6,7 @@ import { logActivity } from "./activity-log.js";
 import { issueService, TERMINAL_HEARTBEAT_RUN_STATUSES } from "./issues.js";
 import { nextCronTickInTimeZone } from "./routines.js";
 import { syncRoutineRunStatusForIssue } from "./routine-run-status.js";
-import { notifyRunDispositionOutbox } from "./run-disposition-outbox-notifications.js";
+import { notifyRunDispositionOutbox, notifyRunDispositionStaleCheck } from "./run-disposition-outbox-notifications.js";
 import {
   raiseRoutineExecutionAlert,
   ROUTINE_EXECUTION_ALERT_CAUSES,
@@ -90,9 +90,14 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
   });
 
   async function finish(row: OutboxRow, resolution: string, now: Date): Promise<DispositionAttemptOutcome> {
-    const [updated] = await db.update(runDispositionOutbox)
-      .set({ state: "resolved", resolution, resolvedAt: now, updatedAt: now })
-      .where(eq(runDispositionOutbox.id, row.id)).returning();
+    const [updated] = await db.transaction(async (tx) => {
+      // The stale check skipped this issue while the row was open. Unless the
+      // issue is now done, it needs that check back.
+      if (resolution !== "written") await notifyRunDispositionStaleCheck(tx, row.issueId, row.companyId);
+      return tx.update(runDispositionOutbox)
+        .set({ state: "resolved", resolution, resolvedAt: now, updatedAt: now })
+        .where(eq(runDispositionOutbox.id, row.id)).returning();
+    });
     return { outcome: "resolved", resolution, row: updated ?? row };
   }
 
@@ -166,6 +171,24 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     return live.length > 0;
   }
 
+  /**
+   * Whether the issue moved on since the row was written. The row is written
+   * only while the issue is `in_progress`, and every write that sets
+   * `in_progress` refreshes `startedAt`. Comments and other activity change
+   * neither, and do not start a run.
+   */
+  async function movedOnSinceRecorded(row: OutboxRow, issue: { status: string; startedAt: Date | null }) {
+    if (issue.status !== "in_progress") return true;
+    if (issue.startedAt && issue.startedAt > row.createdAt) return true;
+    const newer = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, row.companyId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${row.issueId}`,
+      ne(heartbeatRuns.id, row.runId),
+      gt(heartbeatRuns.createdAt, sql`(select created_at from heartbeat_runs where id = ${row.runId}::uuid)`),
+    )).limit(1);
+    return newer.length > 0;
+  }
+
   /** The write for a row this caller has claimed. */
   async function settle(claimed: OutboxRow, now: Date): Promise<DispositionAttemptOutcome> {
     const issue = await db.select({
@@ -175,7 +198,7 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
       cancelledAt: issues.cancelledAt,
       executionRunId: issues.executionRunId,
       checkoutRunId: issues.checkoutRunId,
-      updatedAt: issues.updatedAt,
+      startedAt: issues.startedAt,
     }).from(issues)
       .where(and(eq(issues.id, claimed.issueId), eq(issues.companyId, claimed.companyId)))
       .then((rows) => rows[0] ?? null);
@@ -190,11 +213,10 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     }
     // The guards from run finish held when the row was written. A retry can
     // come up to a day later: a newer run may be working on the issue, or a
-    // person may have reopened or edited it. Either way the close is no longer
-    // this run's to make. The first attempt runs right after those guards, and
-    // run completion itself updates the issue, so only a retry compares times.
+    // person may have moved it. Either way the close is no longer this run's
+    // to make. The first attempt runs right after those guards.
     if (await heldByAnotherRun(claimed, issue)) return finish(claimed, "superseded", now);
-    if (claimed.attemptCount > 1 && issue.updatedAt > claimed.createdAt) return finish(claimed, "superseded", now);
+    if (claimed.attemptCount > 1 && await movedOnSinceRecorded(claimed, issue)) return finish(claimed, "superseded", now);
 
     try {
       await setStatus({
@@ -244,6 +266,7 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
   }) {
     const now = clock();
     const inserted = await db.transaction(async (tx) => {
+      await notifyRunDispositionOutbox(tx, input.issueId, input.companyId);
       const [row] = await tx.insert(runDispositionOutbox).values({
         companyId: input.companyId,
         runId: input.runId,
@@ -255,13 +278,17 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
         createdAt: now,
         updatedAt: now,
       }).onConflictDoNothing({ target: runDispositionOutbox.runId }).returning();
-      if (row) await notifyRunDispositionOutbox(tx, input.issueId, input.companyId);
       return row ?? null;
     });
-    if (inserted) return settle(inserted, now);
-    const existing = await db.select({ id: runDispositionOutbox.id }).from(runDispositionOutbox)
-      .where(eq(runDispositionOutbox.runId, input.runId)).then((rows) => rows[0]!);
-    return attempt(existing.id);
+    const result = inserted
+      ? await settle(inserted, now)
+      : await attempt(await db.select({ id: runDispositionOutbox.id }).from(runDispositionOutbox)
+        .where(eq(runDispositionOutbox.runId, input.runId)).then((rows) => rows[0]!.id));
+    // The worker still holds the lease-end deadline. Move it to the backoff.
+    if (result.outcome === "retry") {
+      await db.transaction((tx) => notifyRunDispositionOutbox(tx, input.issueId, input.companyId));
+    }
+    return result;
   }
 
   async function load(scope: { issueId?: string; companyId?: string } | undefined, cursor?: string) {
@@ -318,23 +345,26 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     issueId: string; companyId: string; routineId: string | null; runId: string; runStatus: string; endedAt: Date;
     /** The exact run end, for the keyset cursor. A Date drops microseconds. */
     endedAtKey: string;
+    /** The latest next attempt among the issue's open outbox rows. */
+    outboxNextAttemptAt: Date | null;
   };
   type StaleCursor = { endedAtKey: string; issueId: string };
 
   /**
    * Open routine execution issues whose latest run ended, with no earlier
-   * alert and no open outbox row the worker still owns. Ordered by run end,
-   * then issue, for keyset paging. A row overdue by more than a claim lease is
-   * not being worked, so it does not hide the issue.
+   * alert. Ordered by run end, then issue, for keyset paging. An issue with an
+   * open outbox row stays a candidate, so it keeps a deadline while the
+   * worker owns the row.
    */
-  async function staleCandidatePage(scope: StaleScope | undefined, cursor: StaleCursor | null, now: Date) {
-    const ownedSince = new Date(now.getTime() - DISPOSITION_CLAIM_LEASE_MS);
+  async function staleCandidatePage(scope: StaleScope | undefined, cursor: StaleCursor | null) {
     const terminal = sql.join([...TERMINAL_HEARTBEAT_RUN_STATUSES].map((status) => sql`${status}`), sql`, `);
     const causes = sql.join(ROUTINE_EXECUTION_ALERT_CAUSE_LIST.map((cause) => sql`${cause}`), sql`, `);
     const statuses = sql.join(OPEN_EXECUTION_STATUSES.map((status) => sql`${status}`), sql`, `);
     const rows = await db.execute(sql`
       select i.id::text as "issueId", i.company_id::text as "companyId", i.origin_id as "routineId",
-        r.id::text as "runId", r.status as "runStatus", r.ended_at as "endedAt", r.ended_at::text as "endedAtKey"
+        r.id::text as "runId", r.status as "runStatus", r.ended_at as "endedAt", r.ended_at::text as "endedAtKey",
+        (select max(o.next_attempt_at) from run_disposition_outbox o
+          where o.issue_id = i.id and o.state = 'open') as "outboxNextAttemptAt"
       from issues i
       cross join lateral (
         select hr.id, hr.status, coalesce(hr.finished_at, hr.updated_at) as ended_at
@@ -346,16 +376,30 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
         and i.status in (${statuses})
         and i.completed_at is null and i.cancelled_at is null and i.hidden_at is null
         and r.status in (${terminal})
-        and not exists (select 1 from run_disposition_outbox o
-          where o.issue_id = i.id and o.state = 'open' and o.next_attempt_at > ${ownedSince.toISOString()}::timestamptz)
         and not exists (select 1 from issue_recovery_actions a
           where a.source_issue_id = i.id and a.cause in (${causes}))
         ${scope?.issueId ? sql`and i.id = ${scope.issueId}::uuid` : sql``}
         ${scope?.companyId ? sql`and i.company_id = ${scope.companyId}::uuid` : sql``}
         ${cursor ? sql`and (r.ended_at, i.id) > (${cursor.endedAtKey}::timestamptz, ${cursor.issueId}::uuid)` : sql``}
       order by r.ended_at, i.id limit ${STALE_SWEEP_PAGE_SIZE}`,
-    ) as unknown as Array<Omit<StaleCandidate, "endedAt"> & { endedAt: Date | string }>;
-    return rows.map((row): StaleCandidate => ({ ...row, endedAt: new Date(row.endedAt) }));
+    ) as unknown as Array<Omit<StaleCandidate, "endedAt" | "outboxNextAttemptAt">
+      & { endedAt: Date | string; outboxNextAttemptAt: Date | string | null }>;
+    return rows.map((row): StaleCandidate => ({
+      ...row,
+      endedAt: new Date(row.endedAt),
+      outboxNextAttemptAt: row.outboxNextAttemptAt === null ? null : new Date(row.outboxNextAttemptAt),
+    }));
+  }
+
+  /**
+   * When a candidate may be alerted: one routine period after its run ended,
+   * and not while the worker owns an open outbox row. A row overdue by more
+   * than a claim lease is not being worked, so it stops holding the alert.
+   */
+  function staleDueAt(row: StaleCandidate, period: number) {
+    const periodDue = row.endedAt.getTime() + period + 1;
+    if (!row.outboxNextAttemptAt) return periodDue;
+    return Math.max(periodDue, row.outboxNextAttemptAt.getTime() + DISPOSITION_CLAIM_LEASE_MS);
   }
 
   /** The period of each routine, read once per pass. */
@@ -378,12 +422,11 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
    * query until a candidate is due or a run ends.
    */
   async function loadStaleExecutions(scope?: StaleScope, cursor?: string) {
-    const now = clock();
-    const rows = await staleCandidatePage(scope, cursor ? JSON.parse(cursor) as StaleCursor : null, now);
-    const periodOf = stalePeriods(now);
+    const rows = await staleCandidatePage(scope, cursor ? JSON.parse(cursor) as StaleCursor : null);
+    const periodOf = stalePeriods(clock());
     const entries: Array<{ issueId: string; companyId: string; dueAt: Date }> = [];
     for (const row of rows) {
-      entries.push({ issueId: row.issueId, companyId: row.companyId, dueAt: new Date(row.endedAt.getTime() + await periodOf(row) + 1) });
+      entries.push({ issueId: row.issueId, companyId: row.companyId, dueAt: new Date(staleDueAt(row, await periodOf(row))) });
     }
     const last = rows.at(-1);
     return {
@@ -407,13 +450,13 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     let nextDueAt: number | null = null;
     let cursor: StaleCursor | null = null;
     for (let page = 0; page < STALE_SWEEP_MAX_PAGES; page++) {
-      const rows = await staleCandidatePage(scope, cursor, now);
+      const rows = await staleCandidatePage(scope, cursor);
       for (const row of rows) {
         examined += 1;
         cursor = { endedAtKey: row.endedAtKey, issueId: row.issueId };
         const period = await periodOf(row);
-        if (now.getTime() - row.endedAt.getTime() <= period) {
-          const dueAt = row.endedAt.getTime() + period + 1;
+        const dueAt = staleDueAt(row, period);
+        if (now.getTime() < dueAt) {
           nextDueAt = nextDueAt === null ? dueAt : Math.min(nextDueAt, dueAt);
           continue;
         }
