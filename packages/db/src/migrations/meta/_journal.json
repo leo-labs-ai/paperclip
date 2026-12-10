@@ -3550,6 +3550,13 @@
       "when": 1796811208891,
       "tag": "0508_red_kulan_gath",
       "breakpoints": true
+    },
+    {
+      "idx": 509,
+      "version": "7",
+      "when": 1796937736523,
+      "tag": "0509_drop_heartbeat_runs_native_response_selection_stats",
+      "breakpoints": true
     }
   ]
 }

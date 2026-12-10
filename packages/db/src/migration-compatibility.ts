@@ -47,6 +47,7 @@ const REASONS = {
   create_trigger_new_table: { compatibility: "online_compatible", message: "Creates a trigger on a table created earlier in this migration." },
   comment: { compatibility: "online_compatible", message: "Sets a catalog comment." },
   create_statistics: { compatibility: "online_compatible", message: "Creates extended planner statistics without blocking reads or writes." },
+  drop_statistics: { compatibility: "online_compatible", message: "Drops extended planner statistics without blocking reads or writes; queries keep working without them." },
   analyze: { compatibility: "online_compatible", message: "Refreshes planner statistics without blocking reads or writes." },
   no_op: { compatibility: "online_compatible", message: "Has no effect on the schema or data." },
   seed_new_table: { compatibility: "online_compatible", message: "Writes rows to a table created earlier in this migration." },
@@ -464,6 +465,7 @@ function classifyStatement(statement: Statement, context: Context, nested = fals
     return splitTopLevelCommas(match[1]).every(isNew) ? ["alter_new_table"] : ["drop_table"];
   }
   if (/^drop index\b/.test(text)) return ["drop_index"];
+  if (/^drop statistics\b/.test(text)) return ["drop_statistics"];
   if (/^drop (?:type|domain)\b/.test(text)) return ["drop_type"];
   if (/^drop\b/.test(text)) return ["drop_object"];
   if (/^truncate\b/.test(text)) return ["truncate"];
