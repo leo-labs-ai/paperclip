@@ -1233,6 +1233,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0495_heartbeat_runs_settled_process_indexes.sql",
   "0503_tiny_rage.sql",
   "0507_numerous_whizzer.sql",
+  "0508_known_tony_stark.sql",
 ]);
 
 export type MigrationProgress = (phase: "inspect" | "reconcile" | "prepare" | "statement" | "journal" | "verify", file?: string, statement?: number) => void;

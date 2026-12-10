@@ -263,6 +263,11 @@ export const heartbeatRuns = pgTable(
       sql`${table.createdAt} DESC`,
       sql`${table.id} DESC`,
     ),
+    // The disposition repair sweep only probes runs bound to a recovery action.
+    companyRecoveryActionCreatedIdx: index("heartbeat_runs_company_recovery_action_created_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'recoveryActionId')`, table.createdAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(sql`(${table.contextSnapshot} ->> 'recoveryActionId') is not null`)
+      .concurrently(),
     companyStatusProcessStartedIdx: index("heartbeat_runs_company_status_process_started_idx").on(
       table.companyId,
       table.status,

@@ -8908,7 +8908,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
   });
 
-  it("reschedules an expired persisted disposition repair without duplicating the retry", async () => {
+  it.each([false, true])("reschedules an expired persisted disposition repair once (previous run: %s)", async (hasPreviousRun) => {
     const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",
       runStatus: "cancelled",
@@ -8954,9 +8954,34 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .returning()
       .then((rows) => rows[0]!);
 
+    const latestRunId = "f0000000-0000-4000-8000-000000000001";
+    const responsibleUserId = randomUUID();
+    if (hasPreviousRun) {
+      const otherCompanyId = randomUUID();
+      const otherAgentId = randomUUID();
+      await db.insert(companies).values({ id: otherCompanyId, name: "Other company", issuePrefix: "OTHER" });
+      await db.insert(agents).values({ id: otherAgentId, companyId: otherCompanyId, name: "Other agent", adapterType: "codex_local" });
+      const context = {
+        recoveryActionId: action.id,
+        retryReason: "issue_disposition_repair",
+        dispositionRepairFingerprint: sourceState.fingerprint,
+      };
+      const createdAt = new Date(Date.now() - 120_000);
+      // For equal timestamps, use the higher run ID. A newer row in another company must not win.
+      await db.insert(heartbeatRuns).values([
+        { companyId, agentId, status: "failed", createdAt, id: "10000000-0000-4000-8000-000000000001",
+          contextSnapshot: { ...context, dispositionRepairAttempt: 4 } },
+        { companyId, agentId, status: "failed", createdAt, id: latestRunId, responsibleUserId,
+          contextSnapshot: { ...context, dispositionRepairAttempt: 2, executionRetryAccounting: spentFailureRetryAccounting },
+          resultJson: { unused: "large-result".repeat(4_000) } },
+        { companyId: otherCompanyId, agentId: otherAgentId, status: "failed", createdAt: new Date(createdAt.getTime() + 1000),
+          contextSnapshot: { ...context, dispositionRepairAttempt: 5 } },
+      ]);
+    }
+    const nextAttempt = hasPreviousRun ? 3 : 2;
     const restartedHeartbeat = heartbeatService(db);
-    await restartedHeartbeat.reconcileStrandedAssignedIssues();
-    await restartedHeartbeat.reconcileStrandedAssignedIssues();
+    await restartedHeartbeat.reconcileStrandedAssignedIssues({ companyId });
+    await restartedHeartbeat.reconcileStrandedAssignedIssues({ companyId });
 
     const [rescheduledAction, retries] = await Promise.all([
       db
@@ -8972,24 +8997,27 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
             eq(heartbeatRuns.companyId, companyId),
             eq(heartbeatRuns.agentId, agentId),
             sql`${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' = ${action.id}`,
-            sql`${heartbeatRuns.contextSnapshot} ->> 'dispositionRepairAttempt' = '2'`,
+            sql`${heartbeatRuns.contextSnapshot} ->> 'dispositionRepairAttempt' = ${String(nextAttempt)}`,
           ),
         ),
     ]);
     expect(rescheduledAction).toMatchObject({
       status: "active",
-      attemptCount: 2,
+      attemptCount: nextAttempt,
       maxAttempts: 5,
     });
     expect(rescheduledAction?.wakePolicy).toMatchObject({
       type: "bounded_owner_disposition_repair",
-      attempt: 2,
+      attempt: nextAttempt,
       maxAttempts: 5,
     });
     expect(retries).toHaveLength(1);
     expect(retries[0]).toMatchObject({
       status: "scheduled_retry",
-      scheduledRetryAttempt: 2,
+      retryOfRunId: hasPreviousRun ? latestRunId : null,
+      responsibleUserId: hasPreviousRun ? responsibleUserId : null,
+      ...(hasPreviousRun ? { contextSnapshot: { executionRetryAccounting: spentFailureRetryAccounting } } : {}),
+      scheduledRetryAttempt: nextAttempt,
       scheduledRetryReason: "issue_disposition_repair",
     });
   });
