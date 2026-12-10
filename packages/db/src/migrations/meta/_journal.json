@@ -3543,6 +3543,13 @@
       "when": 1795048062306,
       "tag": "0507_numerous_whizzer",
       "breakpoints": true
+    },
+    {
+      "idx": 508,
+      "version": "7",
+      "when": 1796811208891,
+      "tag": "0508_red_kulan_gath",
+      "breakpoints": true
     }
   ]
 }

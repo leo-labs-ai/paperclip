@@ -1037,6 +1037,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       if (!conversationSettled) {
         await handleIssueReviewPathDisposition(livenessRun);
         if (livenessRun.runtimeMode !== "native") {
+          // Routine execution issues settle through the disposition outbox in
+          // both runtimes. This goes first, so legacy continuation sees the
+          // issue already done and does not ask the agent for a disposition.
+          try {
+            await handleSuccessfulRunHandoff(livenessRun, agent, { routineExecutionOnly: true });
+          } catch (error) {
+            logger.warn({ err: error, runId: livenessRun.id }, "routine execution disposition for a legacy run failed");
+          }
           await recovery.reconcileLegacyContinuation(livenessRun.id);
         } else {
           await handleRunLivenessContinuation(livenessRun);

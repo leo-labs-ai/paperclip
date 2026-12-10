@@ -159,6 +159,7 @@ export const DELIVERY_QUEUES = {
   toolAction: "tool-action-receipts",
   terminalWorkspaces: "terminal-workspaces",
   routineExecutionStatus: "routine-execution-status",
+  runDispositionOutbox: "run-disposition-outbox",
   routineSchedules: "routine-schedules",
   issueMonitors: "issue-monitors",
   agentTimers: "agent-timers",
