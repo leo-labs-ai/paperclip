@@ -1,6 +1,6 @@
-import { and, asc, eq, gt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lte, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { issues, routineTriggers, runDispositionOutbox } from "@paperclipai/db";
+import { heartbeatRuns, issues, routineTriggers, runDispositionOutbox } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { issueService, TERMINAL_HEARTBEAT_RUN_STATUSES } from "./issues.js";
@@ -26,8 +26,9 @@ export const STALE_SWEEP_PAGE_SIZE = 200;
 const STALE_SWEEP_MAX_PAGES = 5;
 const OPEN_EXECUTION_STATUSES = ["todo", "in_progress"] as const;
 // A 4xx normally means the write was refused and a retry cannot change that.
-// These three mean "try again later".
-const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429]);
+// These mean "try again later". The issue service answers 409 when the task
+// tree changed while it checked the write.
+const RETRYABLE_CLIENT_STATUSES = new Set([408, 409, 425, 429]);
 
 type OutboxRow = typeof runDispositionOutbox.$inferSelect;
 
@@ -149,12 +150,32 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
         lte(runDispositionOutbox.nextAttemptAt, now),
       )).returning();
     if (!claimed) return { outcome: "not_claimed" };
+    return settle(claimed, now);
+  }
 
+  /** Whether a run other than the row's own still holds the issue's execution or checkout lock. */
+  async function heldByAnotherRun(row: OutboxRow, issue: { executionRunId: string | null; checkoutRunId: string | null }) {
+    const others = [issue.executionRunId, issue.checkoutRunId]
+      .filter((id): id is string => id !== null && id !== row.runId);
+    if (others.length === 0) return false;
+    // A finished run's leftover checkout does not own the issue.
+    const live = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      inArray(heartbeatRuns.id, others),
+      notInArray(heartbeatRuns.status, [...TERMINAL_HEARTBEAT_RUN_STATUSES]),
+    )).limit(1);
+    return live.length > 0;
+  }
+
+  /** The write for a row this caller has claimed. */
+  async function settle(claimed: OutboxRow, now: Date): Promise<DispositionAttemptOutcome> {
     const issue = await db.select({
       id: issues.id,
       status: issues.status,
       completedAt: issues.completedAt,
       cancelledAt: issues.cancelledAt,
+      executionRunId: issues.executionRunId,
+      checkoutRunId: issues.checkoutRunId,
+      updatedAt: issues.updatedAt,
     }).from(issues)
       .where(and(eq(issues.id, claimed.issueId), eq(issues.companyId, claimed.companyId)))
       .then((rows) => rows[0] ?? null);
@@ -167,6 +188,13 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     if (!(OPEN_EXECUTION_STATUSES as readonly string[]).includes(issue.status)) {
       return finish(claimed, "superseded", now);
     }
+    // The guards from run finish held when the row was written. A retry can
+    // come up to a day later: a newer run may be working on the issue, or a
+    // person may have reopened or edited it. Either way the close is no longer
+    // this run's to make. The first attempt runs right after those guards, and
+    // run completion itself updates the issue, so only a retry compares times.
+    if (await heldByAnotherRun(claimed, issue)) return finish(claimed, "superseded", now);
+    if (claimed.attemptCount > 1 && issue.updatedAt > claimed.createdAt) return finish(claimed, "superseded", now);
 
     try {
       await setStatus({
@@ -200,7 +228,13 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     return finish(claimed, "written", now);
   }
 
-  /** Write the durable intent, then try once inline. A replay of the same run reuses the row. */
+  /**
+   * Write the durable intent, then try once inline. The row is inserted
+   * already claimed, and the worker is told about it in the same transaction,
+   * so it holds a deadline at the end of the claim lease. If the inline
+   * attempt throws, that deadline retries the row without a restart. A replay
+   * of the same run reuses the row.
+   */
   async function record(input: {
     companyId: string;
     runId: string;
@@ -209,21 +243,25 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     targetStatus?: "done";
   }) {
     const now = clock();
-    const [inserted] = await db.insert(runDispositionOutbox).values({
-      companyId: input.companyId,
-      runId: input.runId,
-      issueId: input.issueId,
-      targetStatus: input.targetStatus ?? "done",
-      completedAt: input.runFinishedAt ?? now,
-      nextAttemptAt: now,
-    }).onConflictDoNothing({ target: runDispositionOutbox.runId }).returning();
-    const row = inserted ?? await db.select().from(runDispositionOutbox)
+    const inserted = await db.transaction(async (tx) => {
+      const [row] = await tx.insert(runDispositionOutbox).values({
+        companyId: input.companyId,
+        runId: input.runId,
+        issueId: input.issueId,
+        targetStatus: input.targetStatus ?? "done",
+        completedAt: input.runFinishedAt ?? now,
+        attemptCount: 1,
+        nextAttemptAt: new Date(now.getTime() + DISPOSITION_CLAIM_LEASE_MS),
+        createdAt: now,
+        updatedAt: now,
+      }).onConflictDoNothing({ target: runDispositionOutbox.runId }).returning();
+      if (row) await notifyRunDispositionOutbox(tx, input.issueId, input.companyId);
+      return row ?? null;
+    });
+    if (inserted) return settle(inserted, now);
+    const existing = await db.select({ id: runDispositionOutbox.id }).from(runDispositionOutbox)
       .where(eq(runDispositionOutbox.runId, input.runId)).then((rows) => rows[0]!);
-    const result = await attempt(row.id);
-    if (result.outcome === "retry" || result.outcome === "not_claimed") {
-      await db.transaction((tx) => notifyRunDispositionOutbox(tx, input.issueId, input.companyId));
-    }
-    return result;
+    return attempt(existing.id);
   }
 
   async function load(scope: { issueId?: string; companyId?: string } | undefined, cursor?: string) {
@@ -284,10 +322,13 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
   type StaleCursor = { endedAtKey: string; issueId: string };
 
   /**
-   * Open routine execution issues whose latest run ended, with no open outbox
-   * row and no earlier alert. Ordered by run end, then issue, for keyset paging.
+   * Open routine execution issues whose latest run ended, with no earlier
+   * alert and no open outbox row the worker still owns. Ordered by run end,
+   * then issue, for keyset paging. A row overdue by more than a claim lease is
+   * not being worked, so it does not hide the issue.
    */
-  async function staleCandidatePage(scope: StaleScope | undefined, cursor: StaleCursor | null) {
+  async function staleCandidatePage(scope: StaleScope | undefined, cursor: StaleCursor | null, now: Date) {
+    const ownedSince = new Date(now.getTime() - DISPOSITION_CLAIM_LEASE_MS);
     const terminal = sql.join([...TERMINAL_HEARTBEAT_RUN_STATUSES].map((status) => sql`${status}`), sql`, `);
     const causes = sql.join(ROUTINE_EXECUTION_ALERT_CAUSE_LIST.map((cause) => sql`${cause}`), sql`, `);
     const statuses = sql.join(OPEN_EXECUTION_STATUSES.map((status) => sql`${status}`), sql`, `);
@@ -305,7 +346,8 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
         and i.status in (${statuses})
         and i.completed_at is null and i.cancelled_at is null and i.hidden_at is null
         and r.status in (${terminal})
-        and not exists (select 1 from run_disposition_outbox o where o.issue_id = i.id and o.state = 'open')
+        and not exists (select 1 from run_disposition_outbox o
+          where o.issue_id = i.id and o.state = 'open' and o.next_attempt_at > ${ownedSince.toISOString()}::timestamptz)
         and not exists (select 1 from issue_recovery_actions a
           where a.source_issue_id = i.id and a.cause in (${causes}))
         ${scope?.issueId ? sql`and i.id = ${scope.issueId}::uuid` : sql``}
@@ -336,8 +378,9 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
    * query until a candidate is due or a run ends.
    */
   async function loadStaleExecutions(scope?: StaleScope, cursor?: string) {
-    const rows = await staleCandidatePage(scope, cursor ? JSON.parse(cursor) as StaleCursor : null);
-    const periodOf = stalePeriods(clock());
+    const now = clock();
+    const rows = await staleCandidatePage(scope, cursor ? JSON.parse(cursor) as StaleCursor : null, now);
+    const periodOf = stalePeriods(now);
     const entries: Array<{ issueId: string; companyId: string; dueAt: Date }> = [];
     for (const row of rows) {
       entries.push({ issueId: row.issueId, companyId: row.companyId, dueAt: new Date(row.endedAt.getTime() + await periodOf(row) + 1) });
@@ -364,7 +407,7 @@ export function runDispositionOutboxService(db: Db, deps: RunDispositionOutboxDe
     let nextDueAt: number | null = null;
     let cursor: StaleCursor | null = null;
     for (let page = 0; page < STALE_SWEEP_MAX_PAGES; page++) {
-      const rows = await staleCandidatePage(scope, cursor);
+      const rows = await staleCandidatePage(scope, cursor, now);
       for (const row of rows) {
         examined += 1;
         cursor = { endedAtKey: row.endedAtKey, issueId: row.issueId };

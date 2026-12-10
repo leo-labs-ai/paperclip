@@ -479,6 +479,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "succeeded", null, expect.any(Object));
   });
 
+  it("settles a legacy run's routine execution issue before legacy continuation, and finishes when that throws", async () => {
+    const f = await fixture();
+    f.deps.handleSuccessfulRunHandoff.mockRejectedValue(new Error("outbox unavailable"));
+    await f.completion.completeRun(f.input);
+    expect(f.deps.handleSuccessfulRunHandoff).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: f.run.id }), expect.objectContaining({ id: f.agent.id }), { routineExecutionOnly: true });
+    await expect(f.deps.handleSuccessfulRunHandoff.mock.results[0]!.value).rejects.toThrow("outbox unavailable");
+    expect(f.deps.recovery.reconcileLegacyContinuation).toHaveBeenCalledExactlyOnceWith(f.run.id);
+    expect(f.deps.handleSuccessfulRunHandoff.mock.invocationCallOrder[0])
+      .toBeLessThan(f.deps.recovery.reconcileLegacyContinuation.mock.invocationCallOrder[0]!);
+    expect(await read(f.run.id)).toMatchObject({ status: "succeeded" });
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "succeeded", null, expect.any(Object));
+  });
+
   // A chat turn can finish while its task keeps waiting: a resubmitted hire
   // approval, an execution stage or a dependency blocker holds the status.
   // The accepted final answer must still reach the conversation. Only a card

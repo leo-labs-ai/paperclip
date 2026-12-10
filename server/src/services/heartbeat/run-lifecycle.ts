@@ -1139,7 +1139,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
       const runIssueId = previous ? previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
       if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyTerminalWorkspaceWork(tx, `issue:${runIssueId}`);
-      if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyRunDispositionStaleCheck(tx, runIssueId, previous.companyId);
+      // The stale-execution query finds an issue's runs by this same field.
+      const staleCheckIssueId = previous ? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
+      if (previous && isHeartbeatRunTerminalStatus(status) && staleCheckIssueId) await notifyRunDispositionStaleCheck(tx, staleCheckIssueId, previous.companyId);
       await notifyExecutionRunWork(tx, previous ? { companyId: previous.companyId, runId: previous.id,
         issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined } : undefined);
       if (previous) await notifyChatRunMilestones(tx, { companyId: previous.companyId, runId: previous.id,
@@ -1867,6 +1869,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   async function handleSuccessfulRunHandoff(
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
+    options: { routineExecutionOnly?: boolean } = {},
   ) {
     if (run.status !== "succeeded") return;
     const context = parseObject(run.contextSnapshot);
@@ -1875,6 +1878,14 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const issueId =
       readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
     if (!issueId) return;
+    // A legacy run only settles a routine execution issue here. Its other
+    // follow-up belongs to legacy continuation, so skip the handoff reads.
+    if (options.routineExecutionOnly) {
+      const originKind = await db.select({ originKind: issues.originKind }).from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
+        .then((rows) => rows[0]?.originKind ?? null);
+      if (originKind !== "routine_execution") return;
+    }
     const waitingContext = await getIssueExecutionContext(run.companyId, issueId);
     if (isWaitingConversation(waitingContext) || waitingContext?.externalConversationState === "waiting") return;
     if (
@@ -2115,6 +2126,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       idempotentWakeExists: Boolean(existingWake),
     });
 
+    if (options.routineExecutionOnly && decision.kind !== "settle_routine_execution") return;
+
     if (isSuccessfulRunHandoffValidPathSkip(decision) && issue) {
       await resolveRequiredSuccessfulRunHandoffOnValidPath(db, {
         companyId: issue.companyId,
@@ -2128,13 +2141,19 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
     if (decision.kind === "settle_routine_execution" && issue) {
       if (!runDispositionOutboxEnabled()) return;
-      await runDispositionOutboxService(db).record({
-        companyId: issue.companyId,
-        runId: run.id,
-        issueId: issue.id,
-        runFinishedAt: run.finishedAt,
-        targetStatus: decision.targetStatus,
-      });
+      // Run completion must not fail on this. Once the row is written, the
+      // outbox worker retries it, and without a row the stale alert still fires.
+      try {
+        await runDispositionOutboxService(db).record({
+          companyId: issue.companyId,
+          runId: run.id,
+          issueId: issue.id,
+          runFinishedAt: run.finishedAt,
+          targetStatus: decision.targetStatus,
+        });
+      } catch (error) {
+        logger.warn({ err: error, runId: run.id, issueId: issue.id }, "routine execution disposition attempt failed");
+      }
       return;
     }
 

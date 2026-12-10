@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -19,7 +19,9 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import {
+  DISPOSITION_CLAIM_LEASE_MS,
   DISPOSITION_GIVE_UP_AFTER_MS,
   DISPOSITION_RETRY_CAP_MS,
   dispositionBackoffMs,
@@ -29,6 +31,21 @@ import {
 } from "../services/run-disposition-outbox.js";
 
 const HOUR = 3_600_000;
+
+// Lets a test make the next alert write throw, as a database error would.
+const alertFailure = vi.hoisted(() => ({ next: null as Error | null }));
+vi.mock("../services/routine-execution-alerts.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/routine-execution-alerts.js")>();
+  return {
+    ...actual,
+    raiseRoutineExecutionAlert: async (...args: Parameters<typeof actual.raiseRoutineExecutionAlert>) => {
+      const failure = alertFailure.next;
+      alertFailure.next = null;
+      if (failure) throw failure;
+      return actual.raiseRoutineExecutionAlert(...args);
+    },
+  };
+});
 
 describe("disposition backoff", () => {
   it("follows 5s, 15s, 1m, 5m, 15m, then doubles up to the 1h cap", () => {
@@ -46,8 +63,9 @@ describe("disposition backoff", () => {
   });
 
   it("treats 4xx as a refusal except the retryable ones", () => {
-    expect([400, 404, 409, 422].map(isPermanentRefusal)).toEqual([true, true, true, true]);
-    expect([408, 425, 429, 500, 503, null].map((s) => isPermanentRefusal(s))).toEqual([false, false, false, false, false, false]);
+    expect([400, 403, 404, 422].map(isPermanentRefusal)).toEqual([true, true, true, true]);
+    expect([408, 409, 425, 429, 500, 503, null].map((s) => isPermanentRefusal(s)))
+      .toEqual([false, false, false, false, false, false, false]);
   });
 
   it("can be switched off with the environment", () => {
@@ -116,6 +134,8 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
       companyId, agentId: agent!.id, status: options.runStatus ?? "succeeded",
       contextSnapshot: { issueId: issue!.id }, finishedAt: endedAt, createdAt: new Date(endedAt.getTime() - 60_000),
     }).returning();
+    // Run completion writes the outbox row after the issue's last update.
+    clock = new Date(Math.max(Date.now(), clock.getTime()) + 1);
     return { companyId, agent: agent!, routine: routine!, issue: issue!, run: run! };
   }
 
@@ -175,7 +195,7 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
     let calls = 0;
     const service = runDispositionOutboxService(db, {
       now,
-      setStatus: async () => { calls += 1; throw refusal(409, "Issue is blocked by unresolved blockers"); },
+      setStatus: async () => { calls += 1; throw refusal(422, "Issue is blocked by unresolved blockers"); },
     });
     const result = await record(f, service);
     expect(result.outcome).toBe("needs_attention");
@@ -183,7 +203,7 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
     expect((await service.attempt((await db.select().from(runDispositionOutbox))[0]!.id)).outcome).toBe("not_claimed");
     expect(calls).toBe(1);
     expect((await db.select().from(runDispositionOutbox))[0]).toMatchObject({
-      state: "needs_attention", lastErrorStatus: 409, lastError: "Issue is blocked by unresolved blockers",
+      state: "needs_attention", lastErrorStatus: 422, lastError: "Issue is blocked by unresolved blockers",
     });
     const actions = await db.select().from(issueRecoveryActions);
     expect(actions).toHaveLength(1);
@@ -226,6 +246,101 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
     const result = await record(f, runDispositionOutboxService(db, { now, setStatus: async () => { writes += 1; } }));
     expect(result).toMatchObject({ outcome: "resolved", resolution: "superseded" });
     expect(writes).toBe(0);
+  });
+
+  it("retries a 409 instead of treating it as a refusal", async () => {
+    const f = await seed();
+    const service = runDispositionOutboxService(db, {
+      now, random: () => 0.5, setStatus: async () => { throw refusal(409, "The task tree changed while this task was checked."); },
+    });
+    expect((await record(f, service)).outcome).toBe("retry");
+    expect((await db.select().from(runDispositionOutbox))[0]).toMatchObject({ state: "open", lastErrorStatus: 409 });
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+  });
+
+  it("retries the row after its claim lease when the first attempt throws, and tells the worker at once", async () => {
+    const f = await seed();
+    let calls = 0;
+    let wakes = 0;
+    const service = runDispositionOutboxService(db, {
+      now,
+      setStatus: async () => { calls += 1; if (calls === 1) throw refusal(422, "refused"); },
+    });
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.runDispositionOutbox, () => { wakes += 1; });
+    alertFailure.next = new Error("alert write failed");
+    try {
+      await expect(record(f, service)).rejects.toThrow("alert write failed");
+      await vi.waitFor(() => expect(wakes).toBeGreaterThan(0));
+    } finally {
+      unsubscribe();
+      alertFailure.next = null;
+    }
+    const [row] = await db.select().from(runDispositionOutbox);
+    expect(row).toMatchObject({ state: "open", attemptCount: 1 });
+    const leaseEnd = clock.getTime() + DISPOSITION_CLAIM_LEASE_MS;
+    expect(row!.nextAttemptAt.getTime()).toBe(leaseEnd);
+    // The worker loads the row with this deadline.
+    expect(await service.load({ issueId: f.issue.id })).toEqual([
+      expect.objectContaining({ id: row!.id, nextAttemptAt: row!.nextAttemptAt }),
+    ]);
+    clock = new Date(leaseEnd - 1);
+    expect((await service.attempt(row!.id)).outcome).toBe("not_claimed");
+    clock = new Date(leaseEnd);
+    expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "written" });
+    expect(calls).toBe(2);
+  });
+
+  describe("a retry rechecks the issue", () => {
+    const failingOnce = (calls: { count: number }) => runDispositionOutboxService(db, {
+      now,
+      random: () => 0.5,
+      setStatus: async () => { calls.count += 1; if (calls.count === 1) throw refusal(503, "upstream unavailable"); },
+    });
+
+    it("leaves the issue to a newer run that holds it", async () => {
+      const f = await seed();
+      const calls = { count: 0 };
+      const service = failingOnce(calls);
+      expect((await record(f, service)).outcome).toBe("retry");
+      const [newer] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.agent.id, status: "running", contextSnapshot: { issueId: f.issue.id },
+      }).returning();
+      await db.update(issues).set({ executionRunId: newer!.id }).where(eq(issues.id, f.issue.id));
+      clock = new Date(clock.getTime() + 6_000);
+      const [row] = await db.select().from(runDispositionOutbox);
+      expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "superseded" });
+      expect(calls.count).toBe(1);
+      expect((await issueRow(f.issue.id)).status).toBe("in_progress");
+    });
+
+    it("still closes when only a finished run's checkout is left", async () => {
+      const f = await seed();
+      const calls = { count: 0 };
+      const service = failingOnce(calls);
+      expect((await record(f, service)).outcome).toBe("retry");
+      const [older] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.agent.id, status: "succeeded", contextSnapshot: { issueId: f.issue.id },
+      }).returning();
+      await db.update(issues).set({ checkoutRunId: older!.id }).where(eq(issues.id, f.issue.id));
+      clock = new Date(clock.getTime() + 6_000);
+      const [row] = await db.select().from(runDispositionOutbox);
+      expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "written" });
+      expect(calls.count).toBe(2);
+    });
+
+    it("leaves an issue someone changed after the run", async () => {
+      const f = await seed();
+      const calls = { count: 0 };
+      const service = failingOnce(calls);
+      expect((await record(f, service)).outcome).toBe("retry");
+      await db.update(issues).set({ status: "todo", updatedAt: new Date(clock.getTime() + 1_000) })
+        .where(eq(issues.id, f.issue.id));
+      clock = new Date(clock.getTime() + 6_000);
+      const [row] = await db.select().from(runDispositionOutbox);
+      expect(await service.attempt(row!.id)).toMatchObject({ outcome: "resolved", resolution: "superseded" });
+      expect(calls.count).toBe(1);
+      expect((await issueRow(f.issue.id)).status).toBe("todo");
+    });
   });
 
   it("gives up after 24 hours and the alert carries the stored last_error", async () => {
@@ -311,6 +426,19 @@ if (!support.supported) console.warn(`Skipping run disposition outbox database t
       const lost = await seed({ cron: "0 * * * *", runStatus: "failed", runEndedAgoMs: 3 * HOUR });
       expect(await service.sweepStaleExecutions()).toMatchObject({ alerted: 1 });
       expect((await db.select().from(issueRecoveryActions))[0]!.sourceIssueId).toBe(lost.issue.id);
+    });
+
+    it("stops deferring to an open row once it is overdue by more than a claim lease", async () => {
+      const f = await seed({ cron: "0 * * * *", runEndedAgoMs: 3 * HOUR });
+      await db.insert(runDispositionOutbox).values({
+        companyId: f.companyId, runId: f.run.id, issueId: f.issue.id, targetStatus: "done",
+        completedAt: new Date(), nextAttemptAt: new Date(clock.getTime() - DISPOSITION_CLAIM_LEASE_MS + 1_000),
+      });
+      const service = runDispositionOutboxService(db, { now });
+      expect(await service.sweepStaleExecutions()).toMatchObject({ alerted: 0 });
+      clock = new Date(clock.getTime() + 2_000);
+      expect(await service.sweepStaleExecutions()).toMatchObject({ alerted: 1 });
+      expect((await db.select().from(issueRecoveryActions))[0]!.sourceIssueId).toBe(f.issue.id);
     });
   });
 });
