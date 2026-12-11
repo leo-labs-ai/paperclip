@@ -77,6 +77,7 @@ export interface ExternalObjectResolverSnapshot {
 
 export type ExternalObjectResolveResult =
   | { ok: true; snapshot: ExternalObjectResolverSnapshot }
+  | { ok: true; notModified: true; etag?: string | null; ttlSeconds?: number }
   | {
       ok: false;
       liveness: Extract<ExternalObjectLivenessState, "auth_required" | "rate_limited" | "unreachable">;
@@ -937,6 +938,23 @@ export function externalObjectService(
         payload: { objectId: object.id, liveness: result.liveness },
       });
       return { object: toObjectPayload(updated ?? object, now), refreshed: true, reason: result.liveness };
+    }
+
+    if ("notModified" in result && result.notModified) {
+      const [updated] = await persistRefresh(object, refreshToken, {
+        etag: result.etag ?? object.etag,
+        liveness: "fresh" as ExternalObjectLivenessState,
+        lastResolvedAt: now,
+        lastErrorAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        nextRefreshAt: addSeconds(now, result.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS),
+        refreshStartedAt: null,
+        refreshToken: null,
+        updatedAt: now,
+      }, input.scheduled, pluginResolution?.pluginId);
+      if (!updated) return refreshSupersededResult(object, now);
+      return { object: toObjectPayload(updated ?? object, now), refreshed: true, reason: "not_modified" as const };
     }
 
     const snapshot = result.snapshot;
