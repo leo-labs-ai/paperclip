@@ -687,6 +687,55 @@ describe("GitHub external object provider", () => {
     expect(JSON.stringify(privateResult)).not.toContain("env-token");
   });
 
+  it("caches negative private-repo visibility denials across sibling objects and backs off 24h", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/repos/acme/app")) return response({ private: true, full_name: "acme/app" });
+      return response({ state: "open", draft: false, merged: false, title: "Private PR" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, {
+      fetch,
+      credentialProvider: async () => ({ token: "env-token", source: "server_env", secretName: null }),
+    });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const first = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
+    const second = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/43", "pull_request") });
+
+    expect(first).toEqual(expect.objectContaining({
+      ok: false,
+      liveness: "auth_required",
+      errorCode: "github_repo_requires_company_token",
+      retryAfterSeconds: 86_400,
+    }));
+    expect(second).toEqual(expect.objectContaining({
+      ok: false,
+      liveness: "auth_required",
+      errorCode: "github_repo_requires_company_token",
+      retryAfterSeconds: 86_400,
+    }));
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends If-None-Match when an etag exists and returns notModified on HTTP 304", async () => {
+    const fetch = vi.fn(async () => new Response(null, { status: 304, headers: { etag: '"etag-v2"' } }));
+    const provider = createGitHubExternalObjectProvider({} as any, {
+      fetch,
+      credentialProvider: async () => ({ token: "company-token", source: "company_secret", secretName: "GITHUB_TOKEN" }),
+    });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: { ...githubObject("pull/42", "pull_request"), etag: '"etag-v1"' },
+    });
+
+    expect(result).toEqual({ ok: true, notModified: true, etag: '"etag-v2"', ttlSeconds: 300 });
+    expect(fetch).toHaveBeenCalledWith(
+      "https://api.github.com/repos/acme/app/pulls/42",
+      expect.objectContaining({ headers: expect.objectContaining({ "if-none-match": '"etag-v1"' }) }),
+    );
+  });
+
   it("lets a company-scoped token resolve a private repository", async () => {
     const fetch = vi.fn(async (url: string) => {
       if (url.endsWith("/repos/acme/app")) return response({ private: true });
@@ -1519,5 +1568,59 @@ describeEmbeddedPostgres("externalObjectService", () => {
       statusTone: "success",
       liveness: "fresh",
     });
+  });
+
+  it("preserves existing snapshot fields and advances nextRefreshAt on notModified responses", async () => {
+    const { companyId, issueId } = await createIssue();
+    const canonical = canonicalizeExternalObjectUrl("https://github.com/acme/app/pull/42")!;
+    const [inserted] = await db.insert(externalObjects).values({
+      companyId,
+      providerKey: "github",
+      objectType: "pull_request",
+      externalId: "github.com/acme/app#42",
+      sanitizedCanonicalUrl: canonical.sanitizedCanonicalUrl,
+      canonicalIdentityHash: canonical.canonicalIdentityHash,
+      displayTitle: "acme/app#42: Keep me",
+      statusKey: "open",
+      statusLabel: "Open",
+      statusCategory: "open",
+      statusTone: "info",
+      liveness: "fresh",
+      isTerminal: false,
+      etag: '"etag-1"',
+      lastErrorCode: "temporary_error",
+      nextRefreshAt: new Date(0),
+    }).returning();
+    await db.insert(externalObjectMentions).values({
+      companyId,
+      sourceIssueId: issueId,
+      sourceKind: "description",
+      objectId: inserted!.id,
+    });
+
+    const resolver: ExternalObjectResolver = {
+      providerKey: "github",
+      objectType: "pull_request",
+      resolve: vi.fn(async ({ object }) => {
+        expect(object.etag).toBe('"etag-1"');
+        return { ok: true as const, notModified: true as const, etag: '"etag-1"', ttlSeconds: 600 };
+      }),
+    };
+    const svc = externalObjectService(db, { resolvers: [resolver], github: false });
+
+    const before = Date.now();
+    const result = await svc.refreshObject(inserted!.id, { companyId, force: true });
+    expect(result.refreshed).toBe(true);
+    expect(result.reason).toBe("not_modified");
+    expect(result.object).toMatchObject({
+      displayTitle: "acme/app#42: Keep me",
+      statusKey: "open",
+      statusLabel: "Open",
+      liveness: "fresh",
+      lastErrorCode: null,
+    });
+    const [stored] = await db.select().from(externalObjects).where(eq(externalObjects.id, inserted!.id));
+    expect(stored!.etag).toBe('"etag-1"');
+    expect(stored!.nextRefreshAt!.getTime()).toBeGreaterThanOrEqual(before + 590_000);
   });
 });

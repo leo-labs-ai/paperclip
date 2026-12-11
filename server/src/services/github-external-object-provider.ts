@@ -16,7 +16,7 @@ type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 type GitHubObjectResolver = Omit<ExternalObjectResolver, "resolve"> & {
   resolve(input: {
     companyId: string;
-    object: { externalId: string; sanitizedCanonicalUrl: string | null };
+    object: { externalId: string; sanitizedCanonicalUrl: string | null; etag?: string | null };
     signal?: AbortSignal;
   }): Promise<ExternalObjectResolveResult>;
 };
@@ -43,6 +43,8 @@ interface GitHubObjectIdentity {
 }
 
 const GITHUB_OBJECT_TTL_SECONDS = 300;
+const AUTH_REQUIRED_RETRY_SECONDS = 86_400;
+const NEGATIVE_PROBE_CACHE_TTL_MS = 30 * 60 * 1000;
 
 function isGitHubHost(host: string) {
   const h = host.toLowerCase();
@@ -434,19 +436,47 @@ export function createGitHubExternalObjectProvider(
   // reference as "probe-verified not-found" using an out-of-date result.
 
   const probeCache = new Map<string, { outcome: RepoProbeOutcome; expiresAt: number }>();
+  // Negative-only visibility cache for server_env probes: caches denials ("hidden" or
+  // isPrivate !== false) so many objects in the same private repo do not re-probe GitHub
+  // on every refresh pass. Never caches a "public" (isPrivate === false) verdict.
+  const negativeServerProbeCache = new Map<string, { outcome: RepoProbeOutcome; expiresAt: number }>();
+
+  function probeCacheKey(companyId: string, identity: GitHubObjectIdentity, headers: Record<string, string>) {
+    const credentialFingerprint = createHash("sha256").update(headers.authorization ?? "anonymous").digest("hex");
+    return `${companyId}\u0000${credentialFingerprint}\u0000${identity.owner.toLowerCase()}\u0000${identity.repo.toLowerCase()}`;
+  }
+
   async function cachedProbeRepoVisibility(
     companyId: string,
     identity: GitHubObjectIdentity,
     headers: Record<string, string>,
     signal: AbortSignal,
   ): Promise<RepoProbeOutcome> {
-    const credentialFingerprint = createHash("sha256").update(headers.authorization ?? "anonymous").digest("hex");
-    const key = `${companyId}\u0000${credentialFingerprint}\u0000${identity.owner.toLowerCase()}\u0000${identity.repo.toLowerCase()}`;
+    const key = probeCacheKey(companyId, identity, headers);
     const cached = probeCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.outcome;
     const outcome = await probeRepoVisibility(identity, { fetch: fetchImpl, headers, signal });
     if (outcome.visibility === "visible" || outcome.visibility === "hidden") {
       probeCache.set(key, { outcome, expiresAt: Date.now() + GITHUB_OBJECT_TTL_SECONDS * 1000 });
+    }
+    return outcome;
+  }
+
+  async function probeServerEnvRepoVisibility(
+    companyId: string,
+    identity: GitHubObjectIdentity,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<RepoProbeOutcome> {
+    const key = probeCacheKey(companyId, identity, headers);
+    const denied = negativeServerProbeCache.get(key);
+    if (denied && denied.expiresAt > Date.now()) return denied.outcome;
+    const outcome = await probeRepoVisibility(identity, { fetch: fetchImpl, headers, signal });
+    // Only cache fail-closed denials ("hidden" or private/unconfirmed public).
+    // Public (visible + isPrivate === false) is NEVER cached so a repo turning private
+    // is detected immediately on the next object refresh.
+    if (outcome.visibility === "hidden" || (outcome.visibility === "visible" && outcome.isPrivate !== false)) {
+      negativeServerProbeCache.set(key, { outcome, expiresAt: Date.now() + NEGATIVE_PROBE_CACHE_TTL_MS });
     }
     return outcome;
   }
@@ -499,7 +529,7 @@ export function createGitHubExternalObjectProvider(
             liveness: "auth_required",
             errorCode: "github_token_unavailable",
             errorMessage: "Configured GitHub credentials could not be resolved.",
-            retryAfterSeconds: GITHUB_OBJECT_TTL_SECONDS,
+            retryAfterSeconds: AUTH_REQUIRED_RETRY_SECONDS,
           };
         }
         const token = credential?.token?.trim() || null;
@@ -518,19 +548,17 @@ export function createGitHubExternalObjectProvider(
         if (!companyScoped) {
           // A server-environment token is instance-wide, so it can read repositories
           // this company cannot. Before reading with it, verify that the repository is
-          // public RIGHT NOW. Never serve this authorization decision from the probe
-          // cache: a repository can become private inside the cache TTL, and a cached
-          // "public" verdict must not authorize a later read of its private contents.
-          // The cache is still used below to classify a 404, where a stale verdict can
-          // only make the object look deleted — it can never expose private data.
-          const probe = await probeRepoVisibility(identity, { fetch: fetchImpl, headers, signal });
+          // public RIGHT NOW. Never serve a "public" authorization verdict from cache;
+          // only fail-closed denials ("hidden" / isPrivate !== false) are cached to
+          // prevent N objects in private repos from burning REST quota every cycle.
+          const probe = await probeServerEnvRepoVisibility(companyId, identity, headers, signal);
           if (probe.visibility === "hidden") {
             return {
               ok: false,
               liveness: "auth_required",
               errorCode: "github_repo_not_accessible",
               errorMessage: `GitHub returned not-found for ${identity.owner}/${identity.repo}. The repository may be private, deleted, or the configured GitHub credentials may lack access to it.`,
-              retryAfterSeconds: GITHUB_OBJECT_TTL_SECONDS,
+              retryAfterSeconds: AUTH_REQUIRED_RETRY_SECONDS,
             };
           }
           if (probe.visibility === "rate_limited") {
@@ -558,17 +586,19 @@ export function createGitHubExternalObjectProvider(
               errorMessage: probe.isPrivate === true
                 ? `The ${identity.owner}/${identity.repo} repository is private. Add a GitHub token for this company to refresh this object.`
                 : `The ${identity.owner}/${identity.repo} repository visibility could not be confirmed as public. Add a GitHub token for this company to refresh this object.`,
-              retryAfterSeconds: GITHUB_OBJECT_TTL_SECONDS,
+              retryAfterSeconds: AUTH_REQUIRED_RETRY_SECONDS,
             };
           }
         }
 
         const apiKind = objectType === "pull_request" ? "pulls" : "issues";
         const url = `${gitHubApiBase(identity.host)}/repos/${encodeURIComponent(identity.owner)}/${encodeURIComponent(identity.repo)}/${apiKind}/${identity.number}`;
+        const requestHeaders: Record<string, string> = { ...headers };
+        if (object.etag?.trim()) requestHeaders["if-none-match"] = object.etag.trim();
 
         let response: Response;
         try {
-          response = await fetchImpl(url, { headers, signal });
+          response = await fetchImpl(url, { headers: requestHeaders, signal });
         } catch {
           return {
             ok: false,
@@ -580,6 +610,14 @@ export function createGitHubExternalObjectProvider(
         }
 
         const etag = response.headers.get("etag");
+        if (response.status === 304) {
+          return {
+            ok: true,
+            notModified: true,
+            etag: etag ?? object.etag ?? null,
+            ttlSeconds: GITHUB_OBJECT_TTL_SECONDS,
+          };
+        }
         if (response.status === 404) {
           // GitHub deliberately returns 404 for repositories the credentials cannot
           // see, to avoid leaking that a private repo exists. A 404 therefore means
@@ -597,7 +635,7 @@ export function createGitHubExternalObjectProvider(
               liveness: "auth_required",
               errorCode: "github_repo_not_accessible",
               errorMessage: `GitHub returned not-found for ${identity.owner}/${identity.repo}. The repository may be private, deleted, or the configured GitHub credentials may lack access to it.`,
-              retryAfterSeconds: GITHUB_OBJECT_TTL_SECONDS,
+              retryAfterSeconds: AUTH_REQUIRED_RETRY_SECONDS,
             };
           }
           if (probe.visibility === "rate_limited") {

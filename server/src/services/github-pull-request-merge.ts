@@ -102,7 +102,7 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: GitHubEx
         sanitizedCanonicalUrl: `https://github.com/${reference.owner}/${reference.repo}/pull/${reference.number}`,
       } as never,
     });
-    if (!result.ok) return { state: "unknown", headRef: null, headSha: null };
+    if (!result.ok || "notModified" in result) return { state: "unknown", headRef: null, headSha: null };
     const data = readRecord(result.snapshot.data);
     const statusKey = result.snapshot.statusKey;
     const workProductState = statusKey === "open" || statusKey === "draft" || statusKey === "merged" || statusKey === "closed"
