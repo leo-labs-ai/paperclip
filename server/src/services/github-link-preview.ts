@@ -33,6 +33,7 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
         sanitizedCanonicalUrl: target.canonicalUrl,
       } });
       if (!result.ok) return { preview: null, maxAgeMs: Math.max(60_000, (result.retryAfterSeconds ?? 60) * 1_000) };
+      if ("notModified" in result) return { preview: null, maxAgeMs: 60_000 };
       const snapshot = result.snapshot;
       const data = snapshot.data;
       if (!data || typeof data.title !== "string" || !data.title.trim()) return { preview: null, maxAgeMs: 60_000 };

@@ -940,7 +940,7 @@ export function externalObjectService(
       return { object: toObjectPayload(updated ?? object, now), refreshed: true, reason: result.liveness };
     }
 
-    if ("notModified" in result && result.notModified) {
+    if ("notModified" in result) {
       const [updated] = await persistRefresh(object, refreshToken, {
         etag: result.etag ?? object.etag,
         liveness: "fresh" as ExternalObjectLivenessState,
