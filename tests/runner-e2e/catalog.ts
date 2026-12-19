@@ -284,7 +284,7 @@ function defaultPermissionProfile(profile: RunnerProfileFixture): RunnerProfileF
   };
 }
 
-const claudeLegacyModel = "claude-sonnet-4-6";
+const claudeLegacyModel = "claude-sonnet-5-5";
 if (!claudeModels.some((model) => model.id === claudeLegacyModel)) {
   throw new Error(
     `Claude adapter does not expose the qualified ${claudeLegacyModel} model`,
