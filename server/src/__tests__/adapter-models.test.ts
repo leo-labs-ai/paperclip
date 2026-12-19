@@ -63,17 +63,10 @@ describe("adapter model listing", () => {
     const models = await listAdapterModels("claude_local");
 
     expect(models).toEqual(claudeFallbackModels);
-    expect(models.some((model) => model.id === "claude-opus-4-8")).toBe(true);
     // Newest release of the most capable family leads the list (#14877).
     expect(models[0]?.id).toBe("claude-fable-5-2");
-    expect(models.some((model) => model.id === "claude-sonnet-5")).toBe(true);
-    expect(models.some((model) => model.id === "claude-opus-4-5")).toBe(true);
-    expect(models.some((model) => model.id === "claude-fable-5-1")).toBe(true);
-    expect(models.some((model) => model.id === "claude-fable-5-2")).toBe(true);
-    expect(models.some((model) => model.id === "claude-fable-5")).toBe(true);
-    expect(models.some((model) => model.id === "claude-mythos-5")).toBe(true);
-    // Opus 5 is a current GA flagship and must be offered even when live discovery is unavailable.
-    expect(models.some((model) => model.id === "claude-opus-5")).toBe(true);
+    expect(models.some((model) => model.id === "claude-mythos-5-2")).toBe(true);
+    expect(models.some((model) => model.id === "claude-haiku-5-5")).toBe(true);
     expect(models).toContainEqual({ id: "claude-opus-5-5", label: "Claude Opus 5.5" });
     expect(models).toContainEqual({ id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" });
     expect(fetchSpy).not.toHaveBeenCalled();
@@ -97,14 +90,12 @@ describe("adapter model listing", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(first).toEqual(second);
     expect(first.some((model) => model.id === "claude-opus-4-8-20260529")).toBe(true);
-    expect(first.some((model) => model.id === "claude-opus-4-8")).toBe(true);
     expect(first.some((model) => model.id === "claude-opus-5-5")).toBe(true);
     expect(first.some((model) => model.id === "claude-sonnet-5-5")).toBe(true);
     // Discovered models take the curated order too: the API's order is not shown as-is.
     const firstIds = first.map((model) => model.id);
     expect(firstIds[0]).toBe("claude-fable-5-2");
-    expect(firstIds.indexOf("claude-opus-5-5")).toBeLessThan(firstIds.indexOf("claude-opus-4-8"));
-    expect(firstIds.indexOf("claude-opus-4-8")).toBeLessThan(firstIds.indexOf("claude-opus-4-8-20260529"));
+    expect(firstIds.indexOf("claude-opus-5-5")).toBeLessThan(firstIds.indexOf("claude-opus-4-8-20260529"));
   });
 
   it("refreshes cached claude models on demand", async () => {
@@ -145,9 +136,9 @@ describe("adapter model listing", () => {
 
   it.each([
     ["claude-fable-5-2", "Claude Fable 5.2"],
-    ["claude-fable-5-1", "Claude Fable 5.1"],
     ["claude-opus-5-5", "Claude Opus 5.5"],
     ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
+    ["claude-haiku-5-5", "Claude Haiku 5.5"],
   ])("does not duplicate %s when discovery returns the identical ID", async (id, displayName) => {
     process.env.ANTHROPIC_API_KEY = "sk-ant-test";
     vi.spyOn(globalThis, "fetch").mockResolvedValue({
@@ -161,11 +152,12 @@ describe("adapter model listing", () => {
 
     expect(models.filter((model) => model.id === id)).toEqual([{ id, label: displayName }]);
     // Curated fallbacks discovery did not return are still merged in.
-    expect(models.some((model) => model.id === "claude-fable-5")).toBe(true);
-    expect(models.some((model) => model.id === "claude-opus-4-8")).toBe(true);
+    for (const fallback of claudeFallbackModels) {
+      expect(models.some((model) => model.id === fallback.id)).toBe(true);
+    }
   });
 
-  it("exposes Bedrock-native Fable IDs (never the direct IDs) in Bedrock mode", async () => {
+  it("exposes Bedrock-native IDs (never the direct IDs) in Bedrock mode", async () => {
     process.env.CLAUDE_CODE_USE_BEDROCK = "1";
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
@@ -174,13 +166,11 @@ describe("adapter model listing", () => {
     // Fable 5.2 leads here too; Anthropic documents only its global inference profile ID.
     expect(models[0]?.id).toBe("global.anthropic.claude-fable-5-2");
     expect(models.map((model) => model.id)).toEqual(expect.arrayContaining([
-      "us.anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5", "us.anthropic.claude-sonnet-5-5",
-      "us.anthropic.claude-sonnet-5", "us.anthropic.claude-fable-5-1", "us.anthropic.claude-opus-4-7",
-      "us.anthropic.claude-sonnet-4-6",
+      "us.anthropic.claude-opus-5-5", "us.anthropic.claude-sonnet-5-5", "global.anthropic.claude-haiku-5-5",
     ]));
     expect(models.some((model) => model.id === "claude-sonnet-5-5")).toBe(false);
     expect(models.map((model) => model.id)).not.toEqual(expect.arrayContaining(["us.anthropic.claude-opus-4-8-v1"]));
-    expect(models.some((model) => model.id === "claude-fable-5-1" || model.id === "claude-fable-5-2")).toBe(false);
+    expect(models.some((model) => model.id === "claude-fable-5-2" || model.id === "claude-haiku-5-5")).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 

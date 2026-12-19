@@ -1335,7 +1335,7 @@ describe("agent routes adapter validation", () => {
   it.each(["codex_local", "claude_local"])("upgrades an existing %s through runner selection with its saved settings", async adapterType => {
     const existing = await mockAgentService.getById();
     const env = { MIGRATION_MARKER: { type: "plain", value: "keep" } };
-    const model = adapterType === "claude_local" ? "claude-sonnet-4-6" : "gpt-5.4";
+    const model = adapterType === "claude_local" ? "claude-sonnet-5-5" : "gpt-5.4";
     mockAgentService.getById.mockResolvedValue({ ...existing, adapterType,
       adapterConfig: { model, effort: "medium", env, promptTemplate: "Keep these instructions", timeoutSec: 180 },
     });
@@ -1455,7 +1455,7 @@ describe("agent routes adapter validation", () => {
     mockAgentService.getById.mockResolvedValue({
       ...existing,
       adapterType: "claude_local",
-      adapterConfig: { model: "claude-sonnet-4-6" },
+      adapterConfig: { model: "claude-sonnet-5-5" },
     });
     const app = await createApp();
 
@@ -1470,7 +1470,7 @@ describe("agent routes adapter validation", () => {
     );
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.adapterConfig).toMatchObject({ provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" });
+    expect(res.body.adapterConfig).toMatchObject({ provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5-5" });
   });
 
   it("accepts qualified local and managed providers on fresh runner agents and hires", async () => {
@@ -1497,7 +1497,7 @@ describe("agent routes adapter validation", () => {
           adapterConfig: {
             provider: "acpx",
             acpxAgent: "claude",
-            model: "claude-sonnet-5",
+            model: "claude-sonnet-5-5",
           },
         }),
     );
@@ -1681,7 +1681,7 @@ describe("agent routes adapter validation", () => {
         managedProfileId: "managed-primary",
         managedAgentsRetentionAcknowledged: true,
       },
-      { model: "claude-opus-5" },
+      { model: "claude-opus-5-5" },
       "paperclip_runner_claude_managed_model_unqualified",
     ],
     [

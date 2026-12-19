@@ -78,7 +78,7 @@ function buildContext(config: Record<string, unknown> = {}) {
       sessionDisplayId: null,
       taskKey: null,
     },
-    config: { model: "claude-opus-5", ...config },
+    config: { model: "claude-mythos-5-2", ...config },
     context: {},
     onLog: vi.fn(async () => {}),
   };

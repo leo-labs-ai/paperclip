@@ -8,7 +8,7 @@ function makeValues(overrides: Partial<CreateConfigValues> = {}): CreateConfigVa
     cwd: "",
     instructionsFilePath: "",
     promptTemplate: "",
-    model: "claude-opus-4-7",
+    model: "claude-opus-5-5",
     thinkingEffort: "",
     chrome: false,
     dangerouslySkipPermissions: true,
