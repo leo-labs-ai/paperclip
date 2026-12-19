@@ -172,6 +172,44 @@ const MODEL_RATES: Array<{ match: RegExp; rates: ModelRates }> = [
     match: /claude-haiku-5-5/i,
     rates: CLAWROUTER_CLAUDE_HAIKU_5_5_PRICING.rates,
   },
+  // Retired ids that ClawRouter still serves (claude-sonnet-5 as a temporary
+  // alias upstreamed to Sonnet 5.5) and that past cost events still carry.
+  {
+    match: /claude-sonnet-5(?!-5)/i,
+    rates: CLAWROUTER_CLAUDE_SONNET_5_5_PRICING.rates,
+  },
+  {
+    match: /claude-opus-5-fast/i,
+    rates: {
+      inputMicrosPerMillion: 10_000_000,
+      cachedInputMicrosPerMillion: 1_000_000,
+      outputMicrosPerMillion: 50_000_000,
+    },
+  },
+  {
+    match: /claude-opus-(4|5)/i,
+    rates: {
+      inputMicrosPerMillion: 5_000_000,
+      cachedInputMicrosPerMillion: 500_000,
+      outputMicrosPerMillion: 25_000_000,
+    },
+  },
+  {
+    match: /claude-sonnet-4/i,
+    rates: {
+      inputMicrosPerMillion: 3_000_000,
+      cachedInputMicrosPerMillion: 300_000,
+      outputMicrosPerMillion: 15_000_000,
+    },
+  },
+  {
+    match: /claude-haiku-4/i,
+    rates: {
+      inputMicrosPerMillion: 1_000_000,
+      cachedInputMicrosPerMillion: 100_000,
+      outputMicrosPerMillion: 5_000_000,
+    },
+  },
   // gpt-5.6 is tiered per variant (luna < terra < sol); each -pro variant prices the
   // same as its base. Most specific first -- MODEL_RATES takes the first match.
   // Cached tokens arrive as a separate count from clawrouter/pi (observed:

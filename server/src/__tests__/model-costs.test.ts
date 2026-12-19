@@ -58,6 +58,19 @@ describe("resolveModelCostCents", () => {
     ).toBe(459);
   });
 
+  it("keeps estimating retired Claude ids that ClawRouter still serves", () => {
+    const usage = {
+      costUsd: 0,
+      billingType: "subscription_included" as const,
+      provider: "clawrouter",
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+    };
+    expect(resolveModelCostCents({ ...usage, model: "clawrouter/claude-sonnet-5-200k" })).toBe(1200);
+    expect(resolveModelCostCents({ ...usage, model: "clawrouter/claude-opus-5-200k" })).toBe(3000);
+    expect(resolveModelCostCents({ ...usage, model: "clawrouter/claude-haiku-4-5" })).toBe(600);
+  });
+
   it("estimates Sonnet and OpenAI-compatible models by normalized model id", () => {
     expect(
       resolveModelCostCents({
