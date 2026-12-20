@@ -42,9 +42,9 @@ const MAX_PROVIDER_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PENDING_EVENTS: usize = 8_320;
 const MAX_EVENTS_PER_POLL: usize = 128;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
-const QUALIFIED_CLAUDE_MODEL: &str = "claude-sonnet-5";
+const QUALIFIED_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 const QUALIFIED_CLAUDE_BETA: &str = "managed-agents-2026-04-01";
-const QUALIFIED_AGENTCORE_MODEL: &str = "global.anthropic.claude-sonnet-4-6";
+const QUALIFIED_AGENTCORE_MODEL: &str = "global.anthropic.claude-sonnet-5-5";
 const QUALIFIED_AGENTCORE_REVISION: &str = "aws-agentcore-harness-context-v2";
 
 fn initial_event_sequence() -> u64 {

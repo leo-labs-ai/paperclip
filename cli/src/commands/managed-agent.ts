@@ -12,7 +12,7 @@ import {
 const ANTHROPIC_ORIGIN = "https://api.anthropic.com";
 const ANTHROPIC_VERSION = "2023-06-01";
 export const CLAUDE_MANAGED_BETA_VERSION = "managed-agents-2026-04-01" as const;
-export const CLAUDE_MANAGED_QUALIFIED_MODEL = "claude-sonnet-5" as const;
+export const CLAUDE_MANAGED_QUALIFIED_MODEL = "claude-sonnet-5-5" as const;
 export const CLAUDE_MANAGED_SYSTEM_PROMPT =
   "You are a Paperclip remote agent. Follow the current user turn and use only the custom tools supplied for that session. Paperclip tool authority, completion, blocking, review, and yielding are enforced by the runner. Never request or infer a Paperclip endpoint or credential.";
 

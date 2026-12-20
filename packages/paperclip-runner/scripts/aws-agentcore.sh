@@ -18,7 +18,7 @@ DEPLOYMENT_MODE="development"
 STACK_NAME="paperclip-agentcore-development"
 STACK_NAME_EXPLICIT=false
 ENDPOINT_NAME="paperclip"
-MODEL_ID="global.anthropic.claude-sonnet-4-6"
+MODEL_ID="global.anthropic.claude-sonnet-5-5"
 MARKETPLACE_PRODUCT_ID="prod-ffvjxvh4ltq64"
 MARKETPLACE_PRODUCT_ID_EXPLICIT=false
 TRUSTED_PRINCIPAL=""
@@ -94,7 +94,7 @@ if [[ ! "$MODEL_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$ ]]; then
   printf 'Bedrock model ID must not contain ARN, path, glob, or wildcard syntax.\n' >&2
   exit 2
 fi
-if [[ "$MODEL_ID" != "global.anthropic.claude-sonnet-4-6" && "$MARKETPLACE_PRODUCT_ID_EXPLICIT" != true ]]; then
+if [[ "$MODEL_ID" != "global.anthropic.claude-sonnet-5-5" && "$MARKETPLACE_PRODUCT_ID_EXPLICIT" != true ]]; then
   printf 'A custom --model requires its exact --marketplace-product-id so subscription authority remains model-scoped.\n' >&2
   exit 2
 fi

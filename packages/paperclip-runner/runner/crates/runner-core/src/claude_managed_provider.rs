@@ -2850,7 +2850,7 @@ pub(crate) mod tests {
                 "id": "session_test",
                 "status": "idle",
                 "environment_id": "env_test",
-                "agent": { "id": "agent_test", "version": 3, "model": { "id": "claude-sonnet-5" } },
+                "agent": { "id": "agent_test", "version": 3, "model": { "id": "claude-sonnet-5-5" } },
                 "budget": { "type": "limit", "max_list_cost": { "currency": "USD", "amount": "100" } }
             });
             if let Some(usage) = session_usage {
@@ -2903,7 +2903,7 @@ pub(crate) mod tests {
 
     fn config() -> ClaudeManagedProviderConfig {
         ClaudeManagedProviderConfig {
-            model: "claude-sonnet-5".to_owned(),
+            model: "claude-sonnet-5-5".to_owned(),
             profile_id: "profile_test".to_owned(),
             anthropic_agent_id: "agent_test".to_owned(),
             agent_version: "3".to_owned(),
@@ -3604,7 +3604,7 @@ pub(crate) mod tests {
                             "agent": {
                                 "id": "agent_test",
                                 "version": 3,
-                                "model": { "id": "claude-sonnet-5" }
+                                "model": { "id": "claude-sonnet-5-5" }
                             },
                             "budget": {
                                 "max_list_cost": { "amount": "100" }
@@ -3959,7 +3959,7 @@ pub(crate) mod tests {
         let body: Value = serde_json::from_str(&create.body).unwrap();
         assert_eq!(
             body.pointer("/agent/model/id"),
-            Some(&json!("claude-sonnet-5"))
+            Some(&json!("claude-sonnet-5-5"))
         );
         assert_eq!(body.pointer("/agent/version"), Some(&json!(3)));
         assert_eq!(

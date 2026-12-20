@@ -2125,7 +2125,7 @@ fn estimate_model_token_cost_usd(
     cache_read_input_tokens: i64,
     cache_write_input_tokens: i64,
 ) -> Option<f64> {
-    if model != "global.anthropic.claude-sonnet-4-6" {
+    if model != "global.anthropic.claude-sonnet-5-5" {
         return None;
     }
     // Qualified 2026-08-21 Bedrock global standard-tier rates per million
@@ -2281,7 +2281,7 @@ mod tests {
 
     fn config() -> AwsAgentCoreProviderConfig {
         AwsAgentCoreProviderConfig {
-            model: "global.anthropic.claude-sonnet-4-6".to_owned(),
+            model: "global.anthropic.claude-sonnet-5-5".to_owned(),
             profile_id: "profile-test".to_owned(),
             region: "us-east-1".to_owned(),
             account_id: "123456789012".to_owned(),
@@ -3408,7 +3408,7 @@ mod tests {
             None
         );
         let estimate = estimate_model_token_cost_usd(
-            "global.anthropic.claude-sonnet-4-6",
+            "global.anthropic.claude-sonnet-5-5",
             1_000_000,
             1_000_000,
             0,
@@ -3417,7 +3417,7 @@ mod tests {
         .unwrap();
         assert!((estimate - 18.0).abs() < f64::EPSILON);
         let cached = estimate_model_token_cost_usd(
-            "global.anthropic.claude-sonnet-4-6",
+            "global.anthropic.claude-sonnet-5-5",
             2_000_000,
             0,
             1_000_000,
@@ -3426,7 +3426,7 @@ mod tests {
         .unwrap();
         assert!((cached - 10.05).abs() < f64::EPSILON);
         let mixed = estimate_model_token_cost_usd(
-            "global.anthropic.claude-sonnet-4-6",
+            "global.anthropic.claude-sonnet-5-5",
             3_000,
             0,
             4_000,

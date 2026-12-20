@@ -3557,6 +3557,13 @@
       "when": 1796937736523,
       "tag": "0509_drop_heartbeat_runs_native_response_selection_stats",
       "breakpoints": true
+    },
+    {
+      "idx": 510,
+      "version": "7",
+      "when": 1797735136586,
+      "tag": "0510_dapper_wind_dancer",
+      "breakpoints": true
     }
   ]
 }

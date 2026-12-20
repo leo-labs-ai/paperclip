@@ -159,7 +159,47 @@ export const CLAWROUTER_CLAUDE_HAIKU_5_5_PRICING: Readonly<{
   },
 };
 
+/** Fable 5.2 and Mythos 5.2 share one published rate card. */
+const CLAUDE_FABLE_MYTHOS_5_2_RATES: ModelRates = {
+  inputMicrosPerMillion: 8_000_000,
+  cachedInputMicrosPerMillion: 200_000,
+  outputMicrosPerMillion: 40_000_000,
+  cacheWriteMultiplier: 2,
+};
+
+export const CLAWROUTER_CLAUDE_FABLE_5_2_PRICING: Readonly<{
+  pricingRef: string;
+  effectiveAt: string;
+  sources: readonly string[];
+  rates: ModelRates;
+}> = {
+  pricingRef: "anthropic-claude-fable-5-2-standard-2026-11-09",
+  effectiveAt: "2026-11-09",
+  sources: ["https://platform.claude.com/docs/en/about-claude/pricing"],
+  rates: CLAUDE_FABLE_MYTHOS_5_2_RATES,
+};
+
+export const CLAWROUTER_CLAUDE_MYTHOS_5_2_PRICING: Readonly<{
+  pricingRef: string;
+  effectiveAt: string;
+  sources: readonly string[];
+  rates: ModelRates;
+}> = {
+  pricingRef: "anthropic-claude-mythos-5-2-standard-2026-11-09",
+  effectiveAt: "2026-11-09",
+  sources: ["https://platform.claude.com/docs/en/about-claude/pricing"],
+  rates: CLAUDE_FABLE_MYTHOS_5_2_RATES,
+};
+
 const MODEL_RATES: Array<{ match: RegExp; rates: ModelRates }> = [
+  {
+    match: /claude-fable-5-2/i,
+    rates: CLAWROUTER_CLAUDE_FABLE_5_2_PRICING.rates,
+  },
+  {
+    match: /claude-mythos-5-2/i,
+    rates: CLAWROUTER_CLAUDE_MYTHOS_5_2_PRICING.rates,
+  },
   {
     match: /claude-opus-5-5/i,
     rates: CLAWROUTER_CLAUDE_OPUS_5_5_PRICING.rates,
