@@ -901,6 +901,38 @@ second-line\" status=401`,
       apiKey: REDACTED_EVENT_VALUE,
     });
   });
+
+  it("redacts key material fields such as the OpenClaw device private key", () => {
+    const pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIdevice\n-----END PRIVATE KEY-----";
+    const result = redactAgentAdapterConfig({
+      url: "wss://gateway.example.test",
+      devicePrivateKeyPem: pem,
+      signingKey: "signing-key-material",
+      encryptionKey: "encryption-key-material",
+      secretKey: "secret-key-material",
+      hmacKey: "hmac-key-material",
+      clientSecret: "client-secret-material",
+      gatewayToken: "gateway-token-material",
+      headers: { "x-openclaw-token": "header-token-material" },
+      sessionKey: "agent:main",
+      sessionKeyStrategy: "issue",
+      claimedApiKeyPath: "/paperclip/claimed-api-key.json",
+      publicKeyPem: "-----BEGIN PUBLIC KEY-----",
+    });
+
+    for (const field of ["devicePrivateKeyPem", "signingKey", "encryptionKey", "secretKey", "hmacKey", "clientSecret", "gatewayToken"]) {
+      expect(result[field], field).toBe(REDACTED_EVENT_VALUE);
+    }
+    expect(result.headers).toEqual({ "x-openclaw-token": REDACTED_EVENT_VALUE });
+    expect(result).toMatchObject({
+      url: "wss://gateway.example.test",
+      sessionKey: "agent:main",
+      sessionKeyStrategy: "issue",
+      claimedApiKeyPath: "/paperclip/claimed-api-key.json",
+      publicKeyPem: "-----BEGIN PUBLIC KEY-----",
+    });
+    expect(JSON.stringify(result)).not.toMatch(/MC4CAQ|-material/);
+  });
 });
 
 describe("redaction of long letter/digit runs", () => {
