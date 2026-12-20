@@ -381,11 +381,15 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
     // `req.setTimeout`: an idle timeout never fires against this peer, because
     // every trickled header line resets it.
     const raw = netCreateServer((socket) => {
-      socket.write("HTTP/1.1 200 OK\r\n");
-      const beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
-      const stop = () => clearInterval(beat);
-      socket.on("close", stop);
-      socket.on("error", stop);
+      // Answer only once the request arrives: since Node 24.24.0 the HTTP client
+      // hangs up on a connection that delivers response bytes before its request.
+      socket.once("data", () => {
+        socket.write("HTTP/1.1 200 OK\r\n");
+        const beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
+        const stop = () => clearInterval(beat);
+        socket.on("close", stop);
+        socket.on("error", stop);
+      });
     });
     await new Promise<void>((resolve) => raw.listen(0, "127.0.0.1", resolve));
     const port = (raw.address() as AddressInfo).port;
