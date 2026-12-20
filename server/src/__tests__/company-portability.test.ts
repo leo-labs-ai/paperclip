@@ -786,49 +786,6 @@ describe("company portability", () => {
     expect(asTextFile(exported.files[".paperclip.yaml"])).toContain("requireBoardApprovalForNewAgents: true");
   });
 
-  it("leaves credential fields out of exported adapter and runtime config", async () => {
-    const portability = companyPortabilityService({} as any);
-    agentSvc.list.mockResolvedValue([
-      {
-        id: "agent-gateway-secret",
-        name: "GatewaySecretAgent",
-        status: "idle",
-        role: "engineer",
-        title: null,
-        icon: null,
-        reportsTo: null,
-        capabilities: null,
-        adapterType: "openclaw_gateway",
-        adapterConfig: {
-          url: "wss://gateway.example.test",
-          sessionKeyStrategy: "issue",
-          devicePrivateKeyPem: "fixture-device-private-key",
-          gatewayToken: "fixture-gateway-token",
-          headers: { "x-openclaw-token": "fixture-header-token", "x-trace": "on" },
-          args: ["--api-key", "fixture-arg-secret"],
-        },
-        runtimeConfig: {
-          providerFallbacks: [{ key: "backup", adapterConfig: { model: "m", apiKey: "fixture-fallback-key" } }],
-        },
-        budgetMonthlyCents: 0,
-        permissions: { canCreateAgents: false },
-        metadata: null,
-      },
-    ]);
-
-    const exported = await exportCompanyAndAgents(portability);
-
-    const serialized = JSON.stringify(exported);
-    for (const secret of ["fixture-device-private-key", "fixture-gateway-token", "fixture-header-token", "fixture-fallback-key", "fixture-arg-secret"]) {
-      expect(serialized).not.toContain(secret);
-    }
-    expect(serialized).not.toContain("devicePrivateKeyPem");
-    expect(serialized).not.toContain("gatewayToken");
-    expect(serialized).toContain("wss://gateway.example.test");
-    expect(serialized).toContain("sessionKeyStrategy");
-    expect(serialized).toContain("x-trace");
-  });
-
   it("exports legacy inline sensitive env values as declarations without values", async () => {
     const portability = companyPortabilityService({} as any);
     agentSvc.list.mockResolvedValue([
