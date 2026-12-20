@@ -12,6 +12,35 @@ describe("complete Anthropic receipt pricing", () => {
     expect(priced.pricingProvenance).toMatchObject({ version: "anthropic-standard-2026-10-12", inputCentsPerMillion: "400", cachedInputCentsPerMillion: "20", cacheWriteCentsPerMillion: "800", outputCentsPerMillion: "2000" });
     expect(priced.costStatus).toBe("estimated");
   });
+  it.each([
+    ["claude-sonnet-5-5", "0.135145800", "anthropic-standard-2026-10-07"],
+    ["claude-fable-5-2", "0.498939600", "anthropic-standard-2026-11-09"],
+    ["claude-mythos-5-2", "0.498939600", "anthropic-standard-2026-11-09"],
+  ])("prices %s from its published rate card", (model, costUsdExact, version) => {
+    const priced = priceAnthropicReceipt({ ...receipt, model });
+    expect(priced.costUsdExact).toBe(costUsdExact);
+    expect(priced.pricingProvenance).toMatchObject({ version });
+  });
+  it("prices a Haiku 5.5 run at base rates only while its whole prompt total fits under 100K tokens", () => {
+    const small = priceAnthropicReceipt({ ...receipt, model: "claude-haiku-5-5",
+      usage: { inputTokens: 5000, cachedInputTokens: 40000, cacheWriteTokens: 1000, outputTokens: 2000 } });
+    expect(small.costUsdExact).toBe("0.002000000");
+    expect(small.pricingProvenance).toMatchObject({ inputCentsPerMillion: "10", outputCentsPerMillion: "50" });
+    expect(small.pricingProvenance?.evidence).not.toContain("long-context");
+
+    const large = priceAnthropicReceipt({ ...receipt, model: "claude-haiku-5-5" });
+    expect(large.costUsdExact).toBe("0.038991900");
+    expect(large.pricingProvenance).toMatchObject({ inputCentsPerMillion: "50", cachedInputCentsPerMillion: "5", cacheWriteCentsPerMillion: "100", outputCentsPerMillion: "250" });
+    expect(large.pricingProvenance?.evidence).toContain("long-context upper rates used");
+  });
+  it.each([
+    [100_000, "10"],
+    [100_001, "50"],
+  ])("switches Haiku 5.5 to long-context rates only above 100K prompt tokens, cache writes included (%i)", (promptTokens, inputCentsPerMillion) => {
+    const priced = priceAnthropicReceipt({ ...receipt, model: "claude-haiku-5-5",
+      usage: { inputTokens: promptTokens - 60_000, cachedInputTokens: 60_000, cacheWriteTokens: 30_000, outputTokens: 10 } });
+    expect(priced.pricingProvenance).toMatchObject({ inputCentsPerMillion });
+  });
   it("prices complete counters conservatively and labels their provenance as an estimate", () => {
     const priced = priceAnthropicReceipt(receipt);
     expect(priced.costUsdExact).toBe("0.155967600");

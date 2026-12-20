@@ -8040,7 +8040,7 @@ registry.registerPath({
         anthropicAgentId: z.string(),
         agentVersion: z.string(),
         environmentId: z.string(),
-        defaultModel: z.literal("claude-sonnet-5").optional(),
+        defaultModel: z.literal("claude-sonnet-5-5").optional(),
         defaultMaxListCostUsd: z.number().positive().optional(),
         apiKeySecretId: z.string(),
         enabled: z.boolean().optional(),

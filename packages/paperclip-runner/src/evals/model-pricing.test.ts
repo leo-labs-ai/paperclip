@@ -42,6 +42,8 @@ describe("model pricing", () => {
     ["clawrouter/claude-opus-5-5-200k", 4, 0.2, 20],
     ["gpt-5.6-luna", 0.2, 0.02, 1.2],
     ["claude-sonnet-5", 2, 0.2, 10],
+    ["claude-sonnet-5-5", 2, 0.1, 10],
+    ["global.anthropic.claude-sonnet-5-5", 2, 0.1, 10],
     ["openrouter/anthropic/claude-sonnet-5", 2, 0.2, 10],
     ["openrouter/qwen/qwen3.8-max-0902", 2, 0.25, 6],
     ["openrouter/google/gemini-3.8-flash", 0.75, 0.075, 3.75],

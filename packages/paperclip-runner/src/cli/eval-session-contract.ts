@@ -308,15 +308,15 @@ export function parseEvalSessionRequest(
   const sessionInput = object(input.session, "request.session");
   const session = sessionInput as unknown as CreateCapabilityLiveSessionInput;
   const model = text(input.model, "request.model");
-  if (provider === "claude_managed" && model !== "claude-sonnet-5") {
-    throw new Error("Claude Managed evals require exact model claude-sonnet-5");
+  if (provider === "claude_managed" && model !== "claude-sonnet-5-5") {
+    throw new Error("Claude Managed evals require exact model claude-sonnet-5-5");
   }
   if (
     provider === "aws_agentcore" &&
-    model !== "global.anthropic.claude-sonnet-4-6"
+    model !== "global.anthropic.claude-sonnet-5-5"
   ) {
     throw new Error(
-      "AWS AgentCore evals require exact model global.anthropic.claude-sonnet-4-6",
+      "AWS AgentCore evals require exact model global.anthropic.claude-sonnet-5-5",
     );
   }
   if (sessionInput.provider !== undefined && sessionInput.provider !== provider) {

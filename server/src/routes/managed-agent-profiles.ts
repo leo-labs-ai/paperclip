@@ -20,7 +20,7 @@ function profileInput(value: unknown): ManagedAgentProfileInput {
     anthropicAgentId: String(body.anthropicAgentId ?? ""),
     agentVersion: String(body.agentVersion ?? ""),
     environmentId: String(body.environmentId ?? ""),
-    defaultModel: String(body.defaultModel ?? "claude-sonnet-5"),
+    defaultModel: String(body.defaultModel ?? "claude-sonnet-5-5"),
     defaultMaxListCostUsd: Number(body.defaultMaxListCostUsd ?? 1),
     apiKeySecretId: String(body.apiKeySecretId ?? ""),
     enabled: body.enabled === true,

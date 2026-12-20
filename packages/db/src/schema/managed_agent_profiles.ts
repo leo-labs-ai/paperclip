@@ -35,7 +35,7 @@ export const managedAgentProfiles = pgTable(
     agentVersion: text("agent_version").notNull(),
     environmentId: text("environment_id").notNull(),
     betaVersion: text("beta_version").notNull().default("managed-agents-2026-04-01"),
-    defaultModel: text("default_model").notNull().default("claude-sonnet-5"),
+    defaultModel: text("default_model").notNull().default("claude-sonnet-5-5"),
     defaultMaxListCostCents: integer("default_max_list_cost_cents").notNull().default(100),
     apiKeySecretId: uuid("api_key_secret_id")
       .notNull()

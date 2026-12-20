@@ -21,7 +21,7 @@ function setupOptions(
     profileKey: "primary",
     displayName: "Primary Claude",
     apiKeySecretId: "11111111-1111-4111-8111-111111111111",
-    model: "claude-sonnet-5",
+    model: "claude-sonnet-5-5",
     maxSessionListCostUsd: "1.25",
     acknowledgeRetention: true,
     companyId: "company-1",
@@ -69,7 +69,7 @@ function safeAgent(id = "agent-1") {
     id,
     archived_at: null,
     version: "7",
-    model: { id: "claude-sonnet-5" },
+    model: { id: "claude-sonnet-5-5" },
     system: CLAUDE_MANAGED_SYSTEM_PROMPT,
     tools: [],
     mcp_servers: [],
@@ -113,7 +113,7 @@ describe("managed-agent CLI validation", () => {
       validateManagedAgentSetup(setupOptions({ model: "claude-opus-5" }), {
         ANTHROPIC_API_KEY: "sk-ant-test",
       }),
-    ).toThrow("qualified Managed Agents model claude-sonnet-5");
+    ).toThrow("qualified Managed Agents model claude-sonnet-5-5");
   });
 
   it("requires a positive spend ceiling that rounds to at least one cent", () => {
@@ -233,7 +233,7 @@ describe("managed-agent CLI setup", () => {
       (call) => call.url.endsWith("/v1/agents") && call.init.method === "POST",
     );
     expect(JSON.parse(String(agentCreate?.init.body))).toMatchObject({
-      model: "claude-sonnet-5",
+      model: "claude-sonnet-5-5",
       tools: [],
       mcp_servers: [],
       skills: [],

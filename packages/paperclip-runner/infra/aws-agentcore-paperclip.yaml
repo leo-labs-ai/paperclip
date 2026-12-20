@@ -29,7 +29,7 @@ Parameters:
     AllowedPattern: "^[A-Za-z0-9_.-]+$"
   BedrockModelId:
     Type: String
-    Default: global.anthropic.claude-sonnet-4-6
+    Default: global.anthropic.claude-sonnet-5-5
     AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$"
     ConstraintDescription: Must be a Bedrock-native model ID without ARN, path, glob, or wildcard syntax.
   BedrockModelResourceArn:

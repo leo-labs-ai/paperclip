@@ -28,8 +28,10 @@ export async function llmCheck(config: PaperclipConfig): Promise<CheckResult> {
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          model: "claude-sonnet-4-5-20250929",
+          model: "claude-haiku-5-5",
           max_tokens: 1,
+          // Haiku 5.5 thinks by default and thinking counts toward max_tokens.
+          thinking: { type: "disabled" },
           messages: [{ role: "user", content: "hi" }],
         }),
       });

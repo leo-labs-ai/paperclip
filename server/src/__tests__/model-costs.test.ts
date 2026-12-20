@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  CLAWROUTER_CLAUDE_FABLE_5_2_PRICING,
   CLAWROUTER_CLAUDE_HAIKU_5_5_PRICING,
+  CLAWROUTER_CLAUDE_MYTHOS_5_2_PRICING,
   CLAWROUTER_CLAUDE_OPUS_5_5_PRICING,
   CLAWROUTER_CLAUDE_SONNET_5_5_PRICING,
   CLAWROUTER_GPT_5_6_TERRA_PRICING,
@@ -42,6 +44,28 @@ describe("resolveModelCostCents", () => {
         outputTokens: 1_000_000,
       }),
     ).toBe(174);
+  });
+
+  it.each([
+    ["clawrouter/claude-fable-5-2", CLAWROUTER_CLAUDE_FABLE_5_2_PRICING, "anthropic-claude-fable-5-2-standard-2026-11-09"],
+    ["clawrouter/claude-mythos-5-2", CLAWROUTER_CLAUDE_MYTHOS_5_2_PRICING, "anthropic-claude-mythos-5-2-standard-2026-11-09"],
+  ])("prices %s at the published $8 / $0.20 / $40 rate card", (model, pricing, pricingRef) => {
+    expect(pricing).toMatchObject({
+      pricingRef,
+      effectiveAt: "2026-11-09",
+      rates: { inputMicrosPerMillion: 8_000_000, cachedInputMicrosPerMillion: 200_000, outputMicrosPerMillion: 40_000_000, cacheWriteMultiplier: 2 },
+    });
+    expect(
+      resolveModelCostCents({
+        costUsd: 0,
+        billingType: "subscription_included",
+        provider: "clawrouter",
+        model,
+        inputTokens: 1_000_000,
+        cachedInputTokens: 1_000_000,
+        outputTokens: 1_000_000,
+      }),
+    ).toBe(4_820);
   });
 
   it("estimates missing ClawRouter Opus costs from underlying model pricing", () => {

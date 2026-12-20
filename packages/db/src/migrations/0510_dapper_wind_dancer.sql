@@ -1,0 +1,1 @@
+ALTER TABLE "managed_agent_profiles" ALTER COLUMN "default_model" SET DEFAULT 'claude-sonnet-5-5';
