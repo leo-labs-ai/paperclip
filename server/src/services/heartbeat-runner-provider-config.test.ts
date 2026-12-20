@@ -342,12 +342,12 @@ describe("Paperclip Runner native provider configuration", () => {
         agentVersion: "7",
         environmentId: "env_remote",
         betaVersion: "managed-agents-2026-04-01",
-        defaultModel: "claude-sonnet-5",
+        defaultModel: "claude-sonnet-5-5",
         defaultMaxListCostCents: 100,
       },
     })).toEqual({
       provider: "claude_managed",
-      model: "claude-sonnet-5",
+      model: "claude-sonnet-5-5",
       managedProfile: {
         profileId: "00000000-0000-4000-8000-000000000001",
         anthropicAgentId: "agent_remote",
@@ -388,14 +388,14 @@ describe("Paperclip Runner native provider configuration", () => {
           contextPrefix: "runner/",
           contextKmsKeyArn: "arn:aws:kms:us-east-1:123456789012:key/key-1",
           qualificationRevision: "aws-agentcore-harness-context-v2",
-          defaultModel: "global.anthropic.claude-sonnet-4-6",
+          defaultModel: "global.anthropic.claude-sonnet-5-5",
           eventExpiryDays: 90,
           defaultMaxEstimatedSessionCostUsd: 1.25,
         },
       },
     })).toMatchObject({
       provider: "aws_agentcore",
-      model: "global.anthropic.claude-sonnet-4-6",
+      model: "global.anthropic.claude-sonnet-5-5",
       agentCoreProfile: {
         profileId: "00000000-0000-4000-8000-000000000002",
         eventExpiryDays: 90,
@@ -442,7 +442,7 @@ describe("Paperclip Runner native provider configuration", () => {
           contextPrefix: "runner/",
           contextKmsKeyArn: "arn:aws:kms:us-east-1:123456789012:key/key-1",
           qualificationRevision: "aws-agentcore-harness-context-v2",
-          defaultModel: "global.anthropic.claude-sonnet-4-6",
+          defaultModel: "global.anthropic.claude-sonnet-5-5",
           eventExpiryDays: 90,
           defaultMaxEstimatedSessionCostUsd: 1.25,
         },
@@ -485,7 +485,7 @@ describe("Paperclip Runner native provider configuration", () => {
         agentVersion: "7",
         environmentId: "env_remote",
         betaVersion: "managed-agents-2026-04-01",
-        defaultModel: "claude-sonnet-5",
+        defaultModel: "claude-sonnet-5-5",
         defaultMaxListCostCents: 100,
       },
     })).toThrow("requires exact model claude-sonnet-5");
@@ -516,12 +516,12 @@ describe("Paperclip Runner native provider configuration", () => {
           contextPrefix: "runner/",
           contextKmsKeyArn: "arn:aws:kms:us-east-1:123456789012:key/key-1",
           qualificationRevision: "aws-agentcore-harness-context-v2",
-          defaultModel: "global.anthropic.claude-sonnet-4-6",
+          defaultModel: "global.anthropic.claude-sonnet-5-5",
           eventExpiryDays: 90,
           defaultMaxEstimatedSessionCostUsd: 1.25,
         },
       },
-    })).toThrow("requires exact model global.anthropic.claude-sonnet-4-6");
+    })).toThrow("requires exact model global.anthropic.claude-sonnet-5-5");
   });
 
   it("fails closed when the persisted backend and current provider disagree", () => {
