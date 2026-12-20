@@ -716,6 +716,14 @@ describe("agent permission routes", () => {
       expect(written?.devicePrivateKeyPem).toBe(pem);
       expect(JSON.stringify(written)).not.toContain("***REDACTED***");
     }
+
+    mockAgentService.update.mockClear();
+    const switched = await requestApp(app, (baseUrl) =>
+      request(baseUrl).patch(`/api/agents/${agentId}`).send({ adapterType: "process", adapterConfig: detail.body.adapterConfig }),
+    );
+    expect(switched.status).toBe(422);
+    expect(JSON.stringify(switched.body)).toContain("redacted value");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
   }, 20_000);
 
   it("redacts company agent list for authenticated company members without agent admin permission", async () => {
