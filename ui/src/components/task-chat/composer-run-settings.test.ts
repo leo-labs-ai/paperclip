@@ -12,8 +12,8 @@ const agent = (adapterType: Agent["adapterType"], provider?: string) => ({
 describe("composer run settings", () => {
   it("resolves known adapter defaults without guessing local CLI settings", () => {
     expect(composerDefaultModel(agent("claude_local"))).toBe("");
-    expect(composerDefaultModel({ ...agent("claude_local"), adapterConfig: { model: "claude-opus-5" } })).toBe("claude-opus-5");
-    expect(composerDefaultModel({ ...agent("claude_local"), adapterConfig: { env: { ANTHROPIC_MODEL: "claude-sonnet-5" } } })).toBe("claude-sonnet-5");
+    expect(composerDefaultModel({ ...agent("claude_local"), adapterConfig: { model: "claude-opus-5-5" } })).toBe("claude-opus-5-5");
+    expect(composerDefaultModel({ ...agent("claude_local"), adapterConfig: { env: { ANTHROPIC_MODEL: "claude-sonnet-5-5" } } })).toBe("claude-sonnet-5-5");
     expect(composerDefaultModel({ ...agent("claude_local"), adapterConfig: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } })).toBe("");
     expect(composerDefaultModel({ ...agent("claude_local"), adapterConfig: { env: { CLAUDE_CODE_USE_VERTEX: "1" } } })).toBe("");
     expect(composerDefaultModel({ ...agent("claude_local"), adapterConfig: { env: { ANTHROPIC_MODEL: { type: "secret_ref", secretId: "model-secret" } } } })).toBe("");
@@ -42,8 +42,8 @@ describe("composer run settings", () => {
     expect(composerEfforts(agent("paperclip_runner", "opencode"), "gpt-6-astra", [])).toEqual([]);
     expect(composerEfforts(agent("codex_local"), "custom-private-model", [])).toEqual([]);
     expect(composerEfforts(agent("opencode_local"), "openrouter/x/y", ["openrouter/x/y"])).toEqual([]);
-    expect(composerEfforts(agent("claude_local"), "claude-sonnet-5", ["claude-sonnet-5"])).toEqual(["low", "medium", "high", "xhigh", "max"]);
-    expect(composerEfforts(agent("claude_local"), "claude-haiku-4-5", ["claude-haiku-4-5"])).toEqual([]);
+    expect(composerEfforts(agent("claude_local"), "claude-sonnet-5-5", ["claude-sonnet-5-5"])).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(composerEfforts(agent("claude_local"), "claude-haiku-5-5", ["claude-haiku-5-5"])).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(composerEfforts(agent("grok_local"), "grok-4.7", ["grok-4.7"])).toEqual(["low", "medium", "high", "xhigh"]);
     expect(composerEfforts(agent("grok_local"), "grok-4.7", [])).toEqual([]);
     expect(composerEfforts(agent("grok_local"), "", ["grok-build"])).toEqual(["low", "medium", "high"]);

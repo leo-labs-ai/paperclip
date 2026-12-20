@@ -287,8 +287,8 @@ describe("claude_local ACP lane", () => {
   });
 
   it("keeps ACP model precedence consistent with CLI and provider overrides", () => {
-    expect(buildClaudeAcpConfig({ model: "claude-sonnet-4-5", env: { ANTHROPIC_MODEL: "opus" } }))
-      .toMatchObject({ model: "claude-sonnet-4-5", env: { ANTHROPIC_MODEL: "claude-sonnet-4-5" } });
+    expect(buildClaudeAcpConfig({ model: "claude-sonnet-5-5", env: { ANTHROPIC_MODEL: "opus" } }))
+      .toMatchObject({ model: "claude-sonnet-5-5", env: { ANTHROPIC_MODEL: "claude-sonnet-5-5" } });
     expect(buildClaudeAcpConfig({}, { ANTHROPIC_MODEL: "custom-model" }))
       .toMatchObject({ model: "custom-model", env: { ANTHROPIC_MODEL: "custom-model" } });
     expect(buildClaudeAcpConfig({}, { CLAUDE_CODE_USE_BEDROCK: "1" }).model).toBe("");
@@ -299,14 +299,14 @@ describe("claude_local ACP lane", () => {
     expect(buildClaudeAcpConfig({
       engine: "acp",
       cwd: "/repo",
-      model: "claude-opus-4-7",
+      model: "claude-opus-5-5",
       effort: "high",
       agentCommand: "custom-claude-acp",
       warmHandleIdleMs: 25,
     })).toMatchObject({
       agent: "claude",
       cwd: "/repo",
-      model: "claude-opus-4-7",
+      model: "claude-opus-5-5",
       effort: "high",
       agentCommand: "custom-claude-acp",
       mode: "persistent",
@@ -561,7 +561,7 @@ describe("claude_local ACP lane", () => {
         engine: "acp",
         cwd: root,
         stateDir: path.join(root, "state"),
-        model: "claude-opus-4-7",
+        model: "claude-opus-5-5",
         effort: "high",
         promptTemplate: "Do the assigned work.",
         paperclipRuntimeSkills: [skill],
@@ -588,7 +588,7 @@ describe("claude_local ACP lane", () => {
     await expect(fs.readFile(path.join(skillRoot!, "review", "SKILL.md"), "utf8")).resolves.toContain("review skill");
     expect(runtimes[0]?.setConfigInputs.map((input) => [input.key, input.value])).toEqual([["effort", "high"]]);
     expect(meta[0]?.commandNotes?.join("\n")).toContain("set via ANTHROPIC_MODEL");
-    expect(meta[0]?.env?.ANTHROPIC_MODEL).toBe("claude-opus-4-7");
+    expect(meta[0]?.env?.ANTHROPIC_MODEL).toBe("claude-opus-5-5");
     const settings = JSON.parse(await fs.readFile(path.join(root, ".claude", "settings.local.json"), "utf8"));
     expect(settings.permissions.defaultMode).toBe("default");
     expect(settings.permissions.allow).toEqual(expect.arrayContaining(["Bash(curl:*)", "Bash(env)"]));
@@ -793,7 +793,7 @@ describe("claude_local ACP lane", () => {
         engine: "acp",
         cwd: root,
         stateDir: path.join(root, "state"),
-        model: "claude-fable-5-1",
+        model: "claude-fable-5-2",
         promptTemplate: "Do the assigned work.",
       },
       onMeta: async (payload: AdapterInvocationMeta) => {
@@ -802,7 +802,7 @@ describe("claude_local ACP lane", () => {
     }));
 
     expect(result.exitCode).toBe(0);
-    expect(meta[0]?.env?.ANTHROPIC_MODEL).toBe("claude-fable-5-1");
+    expect(meta[0]?.env?.ANTHROPIC_MODEL).toBe("claude-fable-5-2");
   });
 
   it("reads the Claude Code version bundled with the ACP bridge", async () => {

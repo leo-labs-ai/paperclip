@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  CLAWROUTER_CLAUDE_HAIKU_5_5_PRICING,
   CLAWROUTER_CLAUDE_OPUS_5_5_PRICING,
+  CLAWROUTER_CLAUDE_SONNET_5_5_PRICING,
   CLAWROUTER_GPT_5_6_TERRA_PRICING,
   CLAWROUTER_GPT_6_LUNA_PRICING,
   CLAWROUTER_GPT_6_SOL_PRICING,
@@ -34,7 +36,7 @@ describe("resolveModelCostCents", () => {
         costUsd: 1.74,
         billingType: "subscription_included",
         provider: "clawrouter",
-        model: "clawrouter/claude-opus-4-8-200k",
+        model: "clawrouter/claude-opus-5-5-200k",
         inputTokens: 1_000_000,
         cachedInputTokens: 1_000_000,
         outputTokens: 1_000_000,
@@ -48,12 +50,25 @@ describe("resolveModelCostCents", () => {
         costUsd: 0,
         billingType: "subscription_included",
         provider: "clawrouter",
-        model: "clawrouter/claude-opus-4-8-200k",
+        model: "clawrouter/claude-opus-5-5-200k",
         inputTokens: 454,
         cachedInputTokens: 9_093_372,
         outputTokens: 138_628,
       }),
-    ).toBe(801);
+    ).toBe(459);
+  });
+
+  it("keeps estimating retired Claude ids that ClawRouter still serves", () => {
+    const usage = {
+      costUsd: 0,
+      billingType: "subscription_included" as const,
+      provider: "clawrouter",
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+    };
+    expect(resolveModelCostCents({ ...usage, model: "clawrouter/claude-sonnet-5-200k" })).toBe(1200);
+    expect(resolveModelCostCents({ ...usage, model: "clawrouter/claude-opus-5-200k" })).toBe(3000);
+    expect(resolveModelCostCents({ ...usage, model: "clawrouter/claude-haiku-4-5" })).toBe(600);
   });
 
   it("estimates Sonnet and OpenAI-compatible models by normalized model id", () => {
@@ -61,12 +76,12 @@ describe("resolveModelCostCents", () => {
       resolveModelCostCents({
         billingType: "subscription_included",
         provider: "claude-bridge",
-        model: "claude-sonnet-4-6",
+        model: "claude-sonnet-5-5",
         inputTokens: 1_000_000,
         cachedInputTokens: 1_000_000,
         outputTokens: 1_000_000,
       }),
-    ).toBe(1830);
+    ).toBe(1210);
     expect(
       resolveModelCostCents({
         billingType: "subscription_included",
@@ -84,7 +99,7 @@ describe("resolveModelCostCents", () => {
       resolveModelCostCents({
         billingType: "metered_api",
         provider: "clawrouter",
-        model: "clawrouter/claude-opus-4-8-200k",
+        model: "clawrouter/claude-opus-5-5-200k",
         inputTokens: 1_000_000,
         cachedInputTokens: 1_000_000,
         outputTokens: 1_000_000,
@@ -109,7 +124,7 @@ describe("resolveCostEventCostCents", () => {
         costCents: 174,
         billingType: "subscription_included",
         provider: "clawrouter",
-        model: "clawrouter/claude-opus-4-8-200k",
+        model: "clawrouter/claude-opus-5-5-200k",
         inputTokens: 1_000_000,
         outputTokens: 1_000_000,
       }),
@@ -122,12 +137,12 @@ describe("resolveCostEventCostCents", () => {
         costCents: 0,
         billingType: "subscription_included",
         provider: "clawrouter",
-        model: "clawrouter/claude-opus-4-8-200k",
+        model: "clawrouter/claude-opus-5-5-200k",
         inputTokens: 454,
         cachedInputTokens: 9_093_372,
         outputTokens: 138_628,
       }),
-    ).toBe(801);
+    ).toBe(459);
   });
 });
 
@@ -135,7 +150,8 @@ describe("fleet model rate coverage (fork)", () => {
   const tokens = { inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 1_000_000 };
 
   it.each([
-    "clawrouter/claude-opus-5-200k",
+    "clawrouter/claude-sonnet-5-5-200k",
+    "clawrouter/claude-haiku-5-5-100k",
     "clawrouter/gpt-5.6-terra",
     "clawrouter/gpt-5.6-sol",
   ])("estimates non-zero subscription cost for %s", (model) => {
@@ -172,6 +188,8 @@ describe("fleet model rate coverage (fork)", () => {
     ["clawrouter/gpt-6-sol-200k", 140],
     ["clawrouter/gpt-6-luna-200k", 7],
     ["clawrouter/claude-opus-5-5-200k", 280],
+    ["clawrouter/claude-sonnet-5-5-200k", 140],
+    ["clawrouter/claude-haiku-5-5-100k", 7],
   ])("prices a short-context request for %s", (model, expectedCostCents) => {
     expect(
       resolveCostEventCostCents({
@@ -190,6 +208,8 @@ describe("fleet model rate coverage (fork)", () => {
     ["clawrouter/gpt-6-sol-200k", 20, 250],
     ["clawrouter/gpt-6-luna-200k", 1, 13],
     ["clawrouter/claude-opus-5-5-200k", 20, 800],
+    ["clawrouter/claude-sonnet-5-5-200k", 10, 400],
+    ["clawrouter/claude-haiku-5-5-100k", 1, 20],
   ])("prices cached reads and cache writes for %s", (model, cachedCostCents, writeCostCents) => {
     const estimate = (cachedInputTokens: number, cacheCreationInputTokens: number) =>
       resolveCostEventCostCents({
@@ -206,7 +226,7 @@ describe("fleet model rate coverage (fork)", () => {
     expect(estimate(0, 1_000_000)).toBe(writeCostCents);
   });
 
-  it("pins GPT-6 and Opus 5.5 fallback pricing to official sources", () => {
+  it("pins GPT-6 and Claude 5.5 fallback pricing to official sources", () => {
     expect(CLAWROUTER_GPT_6_SOL_PRICING).toMatchObject({
       pricingRef: "openai-gpt-6-sol-standard-2026-09-22",
       effectiveAt: "2026-09-22",
@@ -234,6 +254,26 @@ describe("fleet model rate coverage (fork)", () => {
         inputMicrosPerMillion: 4_000_000,
         cachedInputMicrosPerMillion: 200_000,
         outputMicrosPerMillion: 20_000_000,
+        cacheWriteMultiplier: 2,
+      },
+    });
+    expect(CLAWROUTER_CLAUDE_SONNET_5_5_PRICING).toMatchObject({
+      pricingRef: "anthropic-claude-sonnet-5-5-standard-2026-10-07",
+      effectiveAt: "2026-10-07",
+      rates: {
+        inputMicrosPerMillion: 2_000_000,
+        cachedInputMicrosPerMillion: 100_000,
+        outputMicrosPerMillion: 10_000_000,
+        cacheWriteMultiplier: 2,
+      },
+    });
+    expect(CLAWROUTER_CLAUDE_HAIKU_5_5_PRICING).toMatchObject({
+      pricingRef: "anthropic-claude-haiku-5-5-standard-2026-10-07",
+      effectiveAt: "2026-10-07",
+      rates: {
+        inputMicrosPerMillion: 100_000,
+        cachedInputMicrosPerMillion: 10_000,
+        outputMicrosPerMillion: 500_000,
         cacheWriteMultiplier: 2,
       },
     });
@@ -284,21 +324,6 @@ describe("fleet model rate coverage (fork)", () => {
     ).toBe(250);
   });
 
-  it("prices claude-opus-5-fast above standard opus-5", () => {
-    const cost = (model: string) =>
-      resolveCostEventCostCents({
-        costCents: 0,
-        billingType: "subscription_included",
-        provider: "clawrouter",
-        model,
-        inputTokens: 1_000_000,
-        cachedInputTokens: 0,
-        outputTokens: 1_000_000,
-      });
-    expect(cost("clawrouter/claude-opus-5-200k")).toBe(3000);
-    expect(cost("clawrouter/claude-opus-5-fast")).toBe(6000);
-  });
-
   it("prices uncached input for gpt-5.6 instead of netting it against cached tokens", () => {
     // clawrouter reports cached tokens separately; netting them out would zero the
     // uncached input whenever cached > input, which is the common case.
@@ -341,17 +366,17 @@ describe("cache-write pricing", () => {
     costUsd: 0,
     billingType: "subscription_included" as const,
     provider: "clawrouter",
-    model: "clawrouter/claude-sonnet-4-6",
+    model: "clawrouter/claude-sonnet-5-5",
     inputTokens: 0,
     cachedInputTokens: 0,
     outputTokens: 0,
   };
 
-  it("bills Anthropic cache writes at the 1.25x input premium", () => {
-    // 1M cache-write tokens on sonnet: $3/1M input x 1.25 = $3.75 = 375 cents.
+  it("bills Anthropic cache writes at the 1h (2x input) premium", () => {
+    // 1M cache-write tokens on Sonnet 5.5: $2/1M input x 2 = $4 = 400 cents.
     expect(
       resolveModelCostCents({ ...claudeBase, cacheCreationInputTokens: 1_000_000 }),
-    ).toBe(375);
+    ).toBe(400);
   });
 
   it("prices a cache write above the same volume of fresh input", () => {
@@ -400,22 +425,22 @@ describe("cached-token input semantics", () => {
   });
 
   it("does not bill a bundled cache write twice on a cache-write-priced model", () => {
-    // Claude models carry the 1.25x cache-write multiplier. A caller declaring
-    // the bundled shape means input already contains both cache buckets, so a
-    // write must be priced once at 1.25x -- not also at the input rate.
+    // Claude models carry a cache-write multiplier. A caller declaring the
+    // bundled shape means input already contains both cache buckets, so a
+    // write must be priced once at the write rate -- not also at the input rate.
     //
     // 1M input total = 600k true input + 200k cached read + 200k cache write.
-    // $3/1M x 600k + $0.30/1M x 200k + $3.75/1M x 200k = $1.80 + $0.06 + $0.75 = $2.61.
+    // $2/1M x 600k + $0.10/1M x 200k + $4/1M x 200k = $1.20 + $0.02 + $0.80 = $2.02.
     const cost = resolveModelCostCents({
       ...base,
-      model: "clawrouter/claude-sonnet-5",
+      model: "clawrouter/claude-sonnet-5-5",
       inputTokens: 1_000_000,
       cachedInputTokens: 200_000,
       cacheCreationInputTokens: 200_000,
       cachedTokensIncludedInInput: true,
     });
     // Without subtracting the write bucket the 200k would also be billed at the
-    // input rate, inflating this to 321.
-    expect(cost).toBe(261);
+    // input rate, inflating this to 242.
+    expect(cost).toBe(202);
   });
 });

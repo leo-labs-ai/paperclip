@@ -6,8 +6,6 @@ import path from "node:path";
 
 const effortFlagSupportCache = new Map<string, Promise<boolean | null>>();
 
-export const CLAUDE_FABLE_5_1_MIN_CLI_VERSION = "2.1.251";
-
 export function claudeCommandLooksLike(command: string, expected = "claude"): boolean {
   const base = path.basename(command).toLowerCase();
   return base === expected || base === `${expected}.cmd` || base === `${expected}.exe`;
@@ -43,9 +41,8 @@ export function minimumClaudeCliVersionForModel(model: string): string | null {
   if (modelId === "claude-fable-5-2") return "2.1.321";
   if (modelId === "claude-opus-5-5") return "2.1.280";
   if (modelId === "claude-sonnet-5-5") return "2.1.284";
-  return modelId === "claude-fable-5-1"
-    ? CLAUDE_FABLE_5_1_MIN_CLI_VERSION
-    : null;
+  if (modelId === "claude-haiku-5-5") return "2.1.293";
+  return null;
 }
 
 /**

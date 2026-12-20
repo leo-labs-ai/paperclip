@@ -495,14 +495,14 @@ describe("extractClaudeRetryNotBefore", () => {
 describe("claudeModelUsageTotals", () => {
   it("sums per-model usage across models and counts cache writes as input", () => {
     const totals = claudeModelUsageTotals({
-      "claude-fable-5": {
+      "claude-fable-5-2": {
         inputTokens: 100,
         outputTokens: 70_000,
         cacheReadInputTokens: 250_000,
         cacheCreationInputTokens: 4_000,
         costUSD: 1.2,
       },
-      "claude-haiku-4-5": {
+      "claude-haiku-5-5": {
         inputTokens: 50,
         outputTokens: 7_000,
         cacheReadInputTokens: 10_000,
@@ -539,7 +539,7 @@ describe("parseClaudeStreamJson usage extraction", () => {
     const parsed = parseClaudeStreamJson(
       `${resultEvent({
         modelUsage: {
-          "claude-fable-5": {
+          "claude-fable-5-2": {
             inputTokens: 90,
             outputTokens: 77_000,
             cacheReadInputTokens: 300_000,

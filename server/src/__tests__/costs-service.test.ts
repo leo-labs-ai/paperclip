@@ -547,7 +547,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       provider: "clawrouter",
       biller: "claude-bridge",
       billingType: "subscription_included",
-      model: "clawrouter/claude-opus-4-8-200k",
+      model: "clawrouter/claude-opus-5-5-200k",
       inputTokens: 454,
       cachedInputTokens: 9_093_372,
       outputTokens: 138_628,
@@ -559,10 +559,10 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const [agentRow] = await costs.byAgent(companyId);
     const [providerRow] = await costs.byProvider(companyId);
 
-    expect(summary.spendCents).toBe(801);
+    expect(summary.spendCents).toBe(459);
     expect(agentRow).toMatchObject({
       agentId,
-      costCents: 801,
+      costCents: 459,
       subscriptionRunCount: 1,
       subscriptionInputTokens: 454,
       subscriptionCachedInputTokens: 9_093_372,
@@ -572,8 +572,8 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       provider: "clawrouter",
       biller: "claude-bridge",
       billingType: "subscription_included",
-      model: "clawrouter/claude-opus-4-8-200k",
-      costCents: 801,
+      model: "clawrouter/claude-opus-5-5-200k",
+      costCents: 459,
     });
   });
 

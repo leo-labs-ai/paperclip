@@ -119,7 +119,65 @@ export const CLAWROUTER_CLAUDE_OPUS_5_5_PRICING: Readonly<{
   },
 };
 
+export const CLAWROUTER_CLAUDE_SONNET_5_5_PRICING: Readonly<{
+  pricingRef: string;
+  effectiveAt: string;
+  sources: readonly string[];
+  rates: ModelRates;
+}> = {
+  pricingRef: "anthropic-claude-sonnet-5-5-standard-2026-10-07",
+  effectiveAt: "2026-10-07",
+  sources: ["https://platform.claude.com/docs/en/about-claude/pricing"],
+  rates: {
+    inputMicrosPerMillion: 2_000_000,
+    cachedInputMicrosPerMillion: 100_000,
+    outputMicrosPerMillion: 10_000_000,
+    cacheWriteMultiplier: 2,
+  },
+};
+
+/**
+ * Haiku 5.5 bills $0.50/$2.50 (cache read $0.05) once a single prompt exceeds 100K
+ * tokens. A cost event sums a whole run, so its token totals cannot show which
+ * prompts crossed that line; the estimate uses the base tier. ClawRouter settles
+ * each request at its real tier, and a reported cost always wins over this estimate.
+ */
+export const CLAWROUTER_CLAUDE_HAIKU_5_5_PRICING: Readonly<{
+  pricingRef: string;
+  effectiveAt: string;
+  sources: readonly string[];
+  rates: ModelRates;
+}> = {
+  pricingRef: "anthropic-claude-haiku-5-5-standard-2026-10-07",
+  effectiveAt: "2026-10-07",
+  sources: ["https://platform.claude.com/docs/en/about-claude/pricing"],
+  rates: {
+    inputMicrosPerMillion: 100_000,
+    cachedInputMicrosPerMillion: 10_000,
+    outputMicrosPerMillion: 500_000,
+    cacheWriteMultiplier: 2,
+  },
+};
+
 const MODEL_RATES: Array<{ match: RegExp; rates: ModelRates }> = [
+  {
+    match: /claude-opus-5-5/i,
+    rates: CLAWROUTER_CLAUDE_OPUS_5_5_PRICING.rates,
+  },
+  {
+    match: /claude-sonnet-5-5/i,
+    rates: CLAWROUTER_CLAUDE_SONNET_5_5_PRICING.rates,
+  },
+  {
+    match: /claude-haiku-5-5/i,
+    rates: CLAWROUTER_CLAUDE_HAIKU_5_5_PRICING.rates,
+  },
+  // Retired ids that ClawRouter still serves (claude-sonnet-5 as a temporary
+  // alias upstreamed to Sonnet 5.5) and that past cost events still carry.
+  {
+    match: /claude-sonnet-5(?!-5)/i,
+    rates: CLAWROUTER_CLAUDE_SONNET_5_5_PRICING.rates,
+  },
   {
     match: /claude-opus-5-fast/i,
     rates: {
@@ -127,10 +185,6 @@ const MODEL_RATES: Array<{ match: RegExp; rates: ModelRates }> = [
       cachedInputMicrosPerMillion: 1_000_000,
       outputMicrosPerMillion: 50_000_000,
     },
-  },
-  {
-    match: /claude-opus-5-5/i,
-    rates: CLAWROUTER_CLAUDE_OPUS_5_5_PRICING.rates,
   },
   {
     match: /claude-opus-(4|5)/i,
@@ -141,7 +195,7 @@ const MODEL_RATES: Array<{ match: RegExp; rates: ModelRates }> = [
     },
   },
   {
-    match: /claude-sonnet-(4|5)/i,
+    match: /claude-sonnet-4/i,
     rates: {
       inputMicrosPerMillion: 3_000_000,
       cachedInputMicrosPerMillion: 300_000,

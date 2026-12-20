@@ -33,18 +33,27 @@ describe("Claude model defaults", () => {
     expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 
-  it("lists Fable 5.2 first and keeps Fable 5.1 selectable", () => {
-    const ids = models.map((model) => model.id);
-    expect(ids[0]).toBe("claude-fable-5-2");
-    expect(ids).toContain("claude-fable-5-1");
+  it.each([
+    "claude-haiku-5-5",
+    "claude-haiku-5-5[1m]",
+    "global.anthropic.claude-haiku-5-5",
+  ])("requires CLI 2.1.293 and offers all efforts for %s", (model) => {
+    expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.293");
+    expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
+
+  it("lists only the current Claude models, Fable 5.2 first", () => {
+    expect(models.map((model) => model.id)).toEqual([
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+    ]);
   });
 
   it("keeps model-specific Claude reasoning limits", () => {
-    expect(claudeLocalReasoningEffortsForModel("claude-fable-5-1")).toContain("xhigh");
-    expect(claudeLocalReasoningEffortsForModel("claude-sonnet-5")).toContain("max");
-    expect(claudeLocalReasoningEffortsForModel("claude-sonnet-4-6")).toEqual(["low", "medium", "high", "max"]);
-    expect(claudeLocalReasoningEffortsForModel("claude-sonnet-4-5")).toEqual(["low", "medium", "high"]);
-    expect(claudeLocalReasoningEffortsForModel("claude-haiku-4-5")).toEqual([]);
+    expect(claudeLocalReasoningEffortsForModel("claude-mythos-5-2")).toContain("xhigh");
     expect(claudeLocalReasoningEffortsForModel("custom-model")).toEqual(["low", "medium", "high"]);
   });
 
@@ -63,8 +72,8 @@ describe("Claude model defaults", () => {
   });
 
   it("keeps explicit model IDs ahead of environment overrides", () => {
-    expect(resolveClaudeModel(" claude-sonnet-4-5 ", { ANTHROPIC_MODEL: "opus" }))
-      .toBe("claude-sonnet-4-5");
+    expect(resolveClaudeModel(" claude-sonnet-5-5 ", { ANTHROPIC_MODEL: "opus" }))
+      .toBe("claude-sonnet-5-5");
     expect(resolveClaudeModel("", { ANTHROPIC_MODEL: " custom-model " })).toBe("custom-model");
   });
 

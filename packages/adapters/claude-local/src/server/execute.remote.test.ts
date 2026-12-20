@@ -485,7 +485,7 @@ describe("claude remote execution", () => {
         sessionDisplayId: "12345678-1234-4abc-9def-123456789012",
         taskKey: null,
       },
-      config: { model: "claude-opus-5",
+      config: { model: "claude-mythos-5-2",
         engine: "cli",
         command: "claude",
       },
@@ -533,7 +533,7 @@ describe("claude remote execution", () => {
         sessionDisplayId: null,
         taskKey: null,
       },
-      config: { model: "claude-opus-5", engine: "cli", command: "claude", cwd: rootDir, paperclipRuntimeSkills: [] },
+      config: { model: "claude-mythos-5-2", engine: "cli", command: "claude", cwd: rootDir, paperclipRuntimeSkills: [] },
       context: {},
       onLog,
     });
@@ -575,7 +575,7 @@ describe("claude remote execution", () => {
         sessionDisplayId: "12345678-1234-4abc-9def-123456789012",
         taskKey: null,
       },
-      config: { model: "claude-opus-5",
+      config: { model: "claude-mythos-5-2",
         engine: "cli",
         command: "claude",
       },
@@ -643,7 +643,7 @@ describe("claude remote execution", () => {
         sessionDisplayId: null,
         taskKey: null,
       },
-      config: { model: "claude-opus-5",
+      config: { model: "claude-mythos-5-2",
         engine: "cli",
         command: "claude",
       },
@@ -693,7 +693,7 @@ describe("claude remote execution", () => {
           sessionDisplayId: null,
           taskKey: null,
         },
-        config: { model: "claude-opus-5",
+        config: { model: "claude-mythos-5-2",
         engine: "cli",
           command: "claude",
           ...config,
@@ -725,7 +725,7 @@ describe("claude remote execution", () => {
       return { args: call?.[2] ?? [], result };
     }
 
-    it.each(["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"])("passes %s as --model on the CLI lane", async (model) => {
+    it.each(["claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5-5"])("passes %s as --model on the CLI lane", async (model) => {
       const { args } = await executeWithModel("paperclip-claude-model-direct-", {
         model,
       });
@@ -735,20 +735,20 @@ describe("claude remote execution", () => {
       expect(args[modelFlag + 1]).toBe(model);
     });
 
-    it("passes the Bedrock-native Fable 5.1 ID as --model under Bedrock auth", async () => {
+    it("passes the Bedrock-native Sonnet 5.5 ID as --model under Bedrock auth", async () => {
       const { args } = await executeWithModel("paperclip-claude-model-bedrock-", {
-        model: "us.anthropic.claude-fable-5-1",
+        model: "us.anthropic.claude-sonnet-5-5",
         env: { CLAUDE_CODE_USE_BEDROCK: "1" },
       });
 
       const modelFlag = args.indexOf("--model");
       expect(modelFlag).toBeGreaterThanOrEqual(0);
-      expect(args[modelFlag + 1]).toBe("us.anthropic.claude-fable-5-1");
+      expect(args[modelFlag + 1]).toBe("us.anthropic.claude-sonnet-5-5");
     });
 
     it("skips --model for a direct Anthropic ID under Bedrock auth", async () => {
       const { args } = await executeWithModel("paperclip-claude-model-bedrock-skip-", {
-        model: "claude-fable-5-1",
+        model: "claude-sonnet-5-5",
         env: { CLAUDE_CODE_USE_BEDROCK: "1" },
       });
 
@@ -756,7 +756,7 @@ describe("claude remote execution", () => {
     });
 
     it.each([
-      ["claude-fable-5-1", "2.1.251", "2.1.247"],
+      ["claude-haiku-5-5", "2.1.293", "2.1.292"],
       ["claude-opus-5-5", "2.1.280", "2.1.279"],
       ["claude-sonnet-5-5", "2.1.284", "2.1.283"],
     ])("rejects %s before launch below CLI %s", async (model, minimumVersion, detectedVersion) => {
@@ -783,14 +783,14 @@ describe("claude remote execution", () => {
       });
     });
 
-    it("leaves Fable compatibility to explicitly configured custom CLI wrappers", async () => {
+    it("leaves Sonnet 5.5 compatibility to explicitly configured custom CLI wrappers", async () => {
       const { args, result } = await executeWithModel("paperclip-claude-model-wrapper-", {
         command: "/opt/paperclip/claude-wrapper",
-        model: "claude-fable-5-1",
+        model: "claude-sonnet-5-5",
       });
 
       expect(args).toContain("--model");
-      expect(args).toContain("claude-fable-5-1");
+      expect(args).toContain("claude-sonnet-5-5");
       expect(result.errorCode).not.toBe("claude_cli_version_incompatible");
       expect(runChildProcess.mock.calls.some((call) =>
         (call[2] as string[]).includes("--version"),
@@ -849,7 +849,7 @@ describe("claude remote execution", () => {
         sessionDisplayId: "12345678-1234-4abc-9def-123456789012",
         taskKey: null,
       },
-      config: { model: "claude-opus-5",
+      config: { model: "claude-mythos-5-2",
         engine: "cli",
         command: "claude",
         env: { ANTHROPIC_API_KEY: "fixture-anthropic-key" },
