@@ -253,7 +253,7 @@ describe("eval-session request contract", () => {
       provider: "acpx",
       driver: "acpx_runtime",
       acpxAgent: "claude",
-      model: "claude-sonnet-5",
+      model: "claude-sonnet-5-5",
     }))).toMatchObject({ provider: "acpx", acpxAgent: "claude" });
   });
 
@@ -276,13 +276,13 @@ describe("eval-session request contract", () => {
     expect(evalSessionProviderVersion(parseEvalSessionRequest(request({
       provider: "aws_agentcore",
       driver: "aws_agentcore_harness_api",
-      model: "global.anthropic.claude-sonnet-4-6",
+      model: "global.anthropic.claude-sonnet-5-5",
       agentCoreProfile: agentCoreProfile(),
     })))).toBe("aws-agentcore-harness-context-v2");
     expect(evalSessionProviderVersion(parseEvalSessionRequest(request({
       provider: "claude_managed",
       driver: "claude_managed_agents_api",
-      model: "claude-sonnet-5",
+      model: "claude-sonnet-5-5",
       managedProfile: {
         profileId: "managed-qualified",
         anthropicAgentId: "agent-test",
@@ -303,7 +303,7 @@ describe("eval-session request contract", () => {
     expect(parseEvalSessionRequest(request({
       provider: "aws_agentcore",
       driver: "aws_agentcore_harness_api",
-      model: "global.anthropic.claude-sonnet-4-6",
+      model: "global.anthropic.claude-sonnet-5-5",
       agentCoreProfile: agentCoreProfile(),
     }))).toMatchObject({
       provider: "aws_agentcore",
@@ -316,7 +316,7 @@ describe("eval-session request contract", () => {
     expect(parseEvalSessionRequest(request({
       provider: "claude_managed",
       driver: "claude_managed_agents_api",
-      model: "claude-sonnet-5",
+      model: "claude-sonnet-5-5",
       managedProfile: {
         profileId: "managed-qualified",
         anthropicAgentId: "agent-test",
@@ -331,11 +331,11 @@ describe("eval-session request contract", () => {
   it("requires complete remote profiles and AgentCore S3/KMS qualification", () => {
     expect(() => parseEvalSessionRequest(request({
       provider: "aws_agentcore",
-      model: "global.anthropic.claude-sonnet-4-6",
+      model: "global.anthropic.claude-sonnet-5-5",
     }))).toThrow("request.agentCoreProfile must be an object");
     expect(() => parseEvalSessionRequest(request({
       provider: "aws_agentcore",
-      model: "global.anthropic.claude-sonnet-4-6",
+      model: "global.anthropic.claude-sonnet-5-5",
       agentCoreProfile: agentCoreProfile({ contextKmsKeyArn: "" }),
     }))).toThrow("contextKmsKeyArn");
   });
@@ -345,7 +345,7 @@ describe("eval-session request contract", () => {
     (agentVersion) => {
       expect(() => parseEvalSessionRequest(request({
         provider: "claude_managed",
-        model: "claude-sonnet-5",
+        model: "claude-sonnet-5-5",
         managedProfile: {
           profileId: "managed-qualified",
           anthropicAgentId: "agent-test",

@@ -314,7 +314,7 @@ describe("buildPaperclipRunnerConfig", () => {
   it("builds a Claude Managed profile reference with explicit retention and spend controls", () => {
     const config = buildPaperclipRunnerConfig(makeValues({
       adapterType: "paperclip_runner",
-      model: "claude-sonnet-5",
+      model: "claude-sonnet-5-5",
       adapterSchemaValues: {
         provider: "claude_managed",
         managedProfileId: "managed-primary",
@@ -326,7 +326,7 @@ describe("buildPaperclipRunnerConfig", () => {
     expect(config).toMatchObject({
       provider: "claude_managed",
       managedProfileId: "managed-primary",
-      model: "claude-sonnet-5",
+      model: "claude-sonnet-5-5",
       managedAgentsRetentionAcknowledged: true,
       maxSessionListCostUsd: 0.5,
     });
@@ -349,7 +349,7 @@ describe("buildPaperclipRunnerConfig", () => {
     }))).toMatchObject({
       provider: "aws_agentcore",
       agentCoreProfileId: "agentcore-primary",
-      model: "global.anthropic.claude-sonnet-4-6",
+      model: "global.anthropic.claude-sonnet-5-5",
       agentCoreRetentionAcknowledged: true,
       maxEstimatedSessionCostUsd: 0.75,
       maxIterations: 8,

@@ -27,6 +27,11 @@ const RATES: Readonly<Record<string, TokenRatesUsdPerMillion>> = Object.freeze({
   "claude-sonnet-5": { input: 2, cachedInput: 0.2, output: 10 },
   // Amazon Bedrock global cross-region list price for Claude Sonnet 4.6.
   "global.anthropic.claude-sonnet-4-6": { input: 3, cachedInput: 0.3, output: 15 },
+  // Anthropic list price, https://platform.claude.com/docs/en/about-claude/pricing (2026-12-20).
+  "claude-sonnet-5-5": { input: 2, cachedInput: 0.1, output: 10 },
+  // Assumes Bedrock global matches the Anthropic list price, as it did for Sonnet 4.6;
+  // regional endpoints carry a 10% premium and are not priced here.
+  "global.anthropic.claude-sonnet-5-5": { input: 2, cachedInput: 0.1, output: 10 },
   // OpenRouter catalog snapshot: https://openrouter.ai/api/v1/models (2026-09-07).
   // Routing can change the invoice rate; callers retain provider-reported cost too.
   "openrouter/anthropic/claude-sonnet-5": { input: 2, cachedInput: 0.2, output: 10 },

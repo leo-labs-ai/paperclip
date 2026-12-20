@@ -33,6 +33,14 @@ describe("complete Anthropic receipt pricing", () => {
     expect(large.pricingProvenance).toMatchObject({ inputCentsPerMillion: "50", cachedInputCentsPerMillion: "5", cacheWriteCentsPerMillion: "100", outputCentsPerMillion: "250" });
     expect(large.pricingProvenance?.evidence).toContain("long-context upper rates used");
   });
+  it.each([
+    [100_000, "10"],
+    [100_001, "50"],
+  ])("switches Haiku 5.5 to long-context rates only above 100K prompt tokens, cache writes included (%i)", (promptTokens, inputCentsPerMillion) => {
+    const priced = priceAnthropicReceipt({ ...receipt, model: "claude-haiku-5-5",
+      usage: { inputTokens: promptTokens - 60_000, cachedInputTokens: 60_000, cacheWriteTokens: 30_000, outputTokens: 10 } });
+    expect(priced.pricingProvenance).toMatchObject({ inputCentsPerMillion });
+  });
   it("prices complete counters conservatively and labels their provenance as an estimate", () => {
     const priced = priceAnthropicReceipt(receipt);
     expect(priced.costUsdExact).toBe("0.155967600");

@@ -10,10 +10,10 @@ export const CLAUDE_MANAGED_QUALIFICATION = {
   agentCapabilities: "no_tools_no_mcp_no_skills_no_multiagent",
 } as const;
 
-export const CLAUDE_MANAGED_QUALIFIED_MODEL = "claude-sonnet-5" as const;
+export const CLAUDE_MANAGED_QUALIFIED_MODEL = "claude-sonnet-5-5" as const;
 export const AGENTCORE_QUALIFICATION_SUITE =
   "aws-agentcore-harness-context-v2" as const;
-export const AGENTCORE_QUALIFIED_MODEL = "global.anthropic.claude-sonnet-4-6" as const;
+export const AGENTCORE_QUALIFIED_MODEL = "global.anthropic.claude-sonnet-5-5" as const;
 
 const REVISION_PREFIX = "sha256:";
 const SHA256_RE = /^sha256:[0-9a-f]{64}$/;

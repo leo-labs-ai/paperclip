@@ -2403,7 +2403,7 @@ export class CapabilityLiveSession {
         ? {
             managedProfile: {
               ...this.#config.managedProfile,
-              model: this.#config.requestedModel ?? "claude-sonnet-5",
+              model: this.#config.requestedModel ?? "claude-sonnet-5-5",
             },
           }
         : {}),
@@ -2413,7 +2413,7 @@ export class CapabilityLiveSession {
               ...this.#config.agentCoreProfile,
               model:
                 this.#config.requestedModel ??
-                "global.anthropic.claude-sonnet-4-6",
+                "global.anthropic.claude-sonnet-5-5",
             },
           }
         : {}),

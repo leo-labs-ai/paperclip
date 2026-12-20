@@ -298,7 +298,7 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
     ...(provider === "claude_managed"
       ? {
           ...(managedProfileId ? { managedProfileId } : {}),
-          model: configuredModel || "claude-sonnet-5",
+          model: configuredModel || "claude-sonnet-5-5",
           maxSessionListCostUsd:
             Number.isFinite(maxSessionListCostUsd) && maxSessionListCostUsd > 0
               ? maxSessionListCostUsd
@@ -310,7 +310,7 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
     ...(provider === "aws_agentcore"
       ? {
           ...(agentCoreProfileId ? { agentCoreProfileId } : {}),
-          model: configuredModel || "global.anthropic.claude-sonnet-4-6",
+          model: configuredModel || "global.anthropic.claude-sonnet-5-5",
           maxEstimatedSessionCostUsd:
             Number.isFinite(maxEstimatedSessionCostUsd)
               && maxEstimatedSessionCostUsd > 0
