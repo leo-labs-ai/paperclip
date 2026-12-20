@@ -996,10 +996,25 @@ function redactAgentEnvBinding(value: unknown): unknown {
   return REDACTED_EVENT_VALUE;
 }
 
+// Event payloads keep bare `args`, but in an adapter config these keys are the
+// argv the adapter launches, so a flag such as `--api-key` precedes a secret.
+const ADAPTER_CONFIG_ARGS_KEYS = ["args", "extraArgs"] as const;
+
 export function redactAgentAdapterConfig(
   adapterConfig: Record<string, unknown>,
 ): Record<string, unknown> {
   if (!isPlainObject(adapterConfig)) return adapterConfig;
+  const redacted = redactAgentAdapterConfigFields(adapterConfig);
+  for (const key of ADAPTER_CONFIG_ARGS_KEYS) {
+    const value = redacted[key];
+    if (Array.isArray(value)) redacted[key] = sanitizeCommandArgs(value);
+  }
+  return redacted;
+}
+
+function redactAgentAdapterConfigFields(
+  adapterConfig: Record<string, unknown>,
+): Record<string, unknown> {
   if (!isPlainObject(adapterConfig.env)) return redactEventPayload(adapterConfig) ?? {};
 
   // Redact `env` here and sanitize the remaining keys separately, so bindings

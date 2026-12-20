@@ -679,6 +679,7 @@ describe("agent permission routes", () => {
       devicePrivateKeyPem: pem,
       sessionKeyStrategy: "issue",
       timeoutSec: 120,
+      args: ["--api-key", "stored-arg-secret"],
     };
     const storedAgent = { ...baseAgent, adapterType: "openclaw_gateway", adapterConfig: storedAdapterConfig };
     mockAgentService.getById.mockResolvedValue(storedAgent);
@@ -700,7 +701,7 @@ describe("agent permission routes", () => {
     expect(detail.body.adapterConfig.devicePrivateKeyPem).toBe("***REDACTED***");
     expect(list.body[0].adapterConfig.devicePrivateKeyPem).toBe("***REDACTED***");
     expect(detail.body.adapterConfig.sessionKeyStrategy).toBe("issue");
-    expect(JSON.stringify([detail.body, list.body])).not.toContain("stored-device-key");
+    expect(JSON.stringify([detail.body, list.body])).not.toMatch(/stored-device-key|stored-arg-secret/);
 
     for (const adapterConfig of [
       detail.body.adapterConfig,
@@ -714,6 +715,7 @@ describe("agent permission routes", () => {
       const written = (mockAgentService.update.mock.calls[0]?.[1] as { adapterConfig?: Record<string, unknown> })
         .adapterConfig;
       expect(written?.devicePrivateKeyPem).toBe(pem);
+      if (adapterConfig === detail.body.adapterConfig) expect(written?.args).toEqual(storedAdapterConfig.args);
       expect(JSON.stringify(written)).not.toContain("***REDACTED***");
     }
 

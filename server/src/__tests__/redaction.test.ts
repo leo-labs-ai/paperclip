@@ -833,6 +833,18 @@ second-line\" status=401`,
     expect(result?.argv).toEqual(["--api-key", REDACTED_EVENT_VALUE]);
   });
 
+  it("redacts flag-split secrets in adapter config args and extraArgs", () => {
+    const withEnv = redactAgentAdapterConfig({
+      args: ["--api-key", "process-arg-secret", "--verbose"],
+      extraArgs: ["--token=extra-arg-secret"],
+      env: {},
+    });
+    const withoutEnv = redactAgentAdapterConfig({ args: ["--api-key", "process-arg-secret"] });
+
+    expect(withEnv.args).toEqual(["--api-key", REDACTED_EVENT_VALUE, "--verbose"]);
+    expect(JSON.stringify([withEnv, withoutEnv])).not.toContain("arg-secret");
+  });
+
   it("redacts every plaintext agent env binding while preserving secret references", () => {
     const plaintextValue = "adapter-env-value-must-not-leak";
 

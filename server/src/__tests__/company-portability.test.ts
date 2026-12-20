@@ -805,6 +805,7 @@ describe("company portability", () => {
           devicePrivateKeyPem: "fixture-device-private-key",
           gatewayToken: "fixture-gateway-token",
           headers: { "x-openclaw-token": "fixture-header-token", "x-trace": "on" },
+          args: ["--api-key", "fixture-arg-secret"],
         },
         runtimeConfig: {
           providerFallbacks: [{ key: "backup", adapterConfig: { model: "m", apiKey: "fixture-fallback-key" } }],
@@ -818,11 +819,11 @@ describe("company portability", () => {
     const exported = await exportCompanyAndAgents(portability);
 
     const serialized = JSON.stringify(exported);
-    for (const secret of ["fixture-device-private-key", "fixture-gateway-token", "fixture-header-token", "fixture-fallback-key"]) {
+    for (const secret of ["fixture-device-private-key", "fixture-gateway-token", "fixture-header-token", "fixture-fallback-key", "fixture-arg-secret"]) {
       expect(serialized).not.toContain(secret);
     }
-    expect(serialized).not.toContain("***REDACTED***");
     expect(serialized).not.toContain("devicePrivateKeyPem");
+    expect(serialized).not.toContain("gatewayToken");
     expect(serialized).toContain("wss://gateway.example.test");
     expect(serialized).toContain("sessionKeyStrategy");
     expect(serialized).toContain("x-trace");

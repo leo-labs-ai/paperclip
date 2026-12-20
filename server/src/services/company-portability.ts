@@ -81,7 +81,7 @@ import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/serv
 import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
-import { REDACTED_EVENT_VALUE, redactEventPayload } from "../redaction.js";
+import { REDACTED_EVENT_VALUE, redactAgentAdapterConfig } from "../redaction.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
@@ -2271,7 +2271,11 @@ function ensureMarkdownPath(pathValue: string) {
   return normalized;
 }
 
-/** An export is meant to be shared, so a credential leaves it entirely rather than as a placeholder an import would store. */
+/**
+ * An export is meant to be shared, so a credential field leaves it entirely rather than as a
+ * placeholder an import would store. A redacted argv element stays as a placeholder: dropping
+ * it would shift the arguments after it.
+ */
 function dropRedactedValues(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(dropRedactedValues);
   if (typeof value !== "object" || value === null) return value;
@@ -2286,7 +2290,7 @@ function normalizePortableConfig(
   value: unknown,
 ): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
-  const input = dropRedactedValues(redactEventPayload(value as Record<string, unknown>)) as Record<string, unknown>;
+  const input = dropRedactedValues(redactAgentAdapterConfig(value as Record<string, unknown>)) as Record<string, unknown>;
   const next: Record<string, unknown> = {};
 
   for (const [key, entry] of Object.entries(input)) {
