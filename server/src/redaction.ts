@@ -1,7 +1,7 @@
 import { redactCommandText } from "@paperclipai/adapter-utils";
 import { isPublicExecutorToolSelector, looksLikeCredentialJwt } from "@paperclipai/adapter-utils/command-redaction";
 
-const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
+const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|(?:secret|signing|encryption|hmac)[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary|pem))*`;
 const SECRET_FIELD_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;
 
 const SECRET_PAYLOAD_KEY_RE = new RegExp(`^(?:${SECRET_FIELD_NAME_PATTERN})(?:_plain|_ref)?$`, "i");
@@ -996,10 +996,25 @@ function redactAgentEnvBinding(value: unknown): unknown {
   return REDACTED_EVENT_VALUE;
 }
 
+// Event payloads keep bare `args`, but in an adapter config these keys are the
+// argv the adapter launches, so a flag such as `--api-key` precedes a secret.
+const ADAPTER_CONFIG_ARGS_KEYS = ["args", "extraArgs"] as const;
+
 export function redactAgentAdapterConfig(
   adapterConfig: Record<string, unknown>,
 ): Record<string, unknown> {
   if (!isPlainObject(adapterConfig)) return adapterConfig;
+  const redacted = redactAgentAdapterConfigFields(adapterConfig);
+  for (const key of ADAPTER_CONFIG_ARGS_KEYS) {
+    const value = redacted[key];
+    if (Array.isArray(value)) redacted[key] = sanitizeCommandArgs(value);
+  }
+  return redacted;
+}
+
+function redactAgentAdapterConfigFields(
+  adapterConfig: Record<string, unknown>,
+): Record<string, unknown> {
   if (!isPlainObject(adapterConfig.env)) return redactEventPayload(adapterConfig) ?? {};
 
   // Redact `env` here and sanitize the remaining keys separately, so bindings

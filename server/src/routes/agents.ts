@@ -5774,6 +5774,16 @@ export function agentRoutes(
           patchData[key] = restoreAgentConfigurationRedactions(patchData[key], existing[key], displayed[key]);
         }
       }
+    } else if (hasOwn(patchData, "adapterConfig")) {
+      // API and MCP clients often echo a redacted read back without a revision;
+      // the placeholder must never replace the stored secret. A new adapter type
+      // inherits no stored secret, so any placeholder is rejected there.
+      const sameAdapter = patchData.adapterType === undefined || patchData.adapterType === existing.adapterType;
+      patchData.adapterConfig = restoreAgentConfigurationRedactions(
+        patchData.adapterConfig,
+        sameAdapter ? existing.adapterConfig : {},
+        sameAdapter ? redactAgentAdapterConfig(existing.adapterConfig) : {},
+      );
     }
     const requestedStatus = patchData.status;
     delete patchData.status;

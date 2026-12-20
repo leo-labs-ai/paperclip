@@ -672,6 +672,62 @@ describe("agent permission routes", () => {
     expect(JSON.stringify(updateCallArgs?.adapterConfig ?? {})).not.toContain("***REDACTED***");
   }, 20_000);
 
+  it("redacts the OpenClaw device private key on reads and keeps it when the redacted config is written back", async () => {
+    const pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIstored-device-key\n-----END PRIVATE KEY-----";
+    const storedAdapterConfig = {
+      url: "wss://gateway.example.test",
+      devicePrivateKeyPem: pem,
+      sessionKeyStrategy: "issue",
+      timeoutSec: 120,
+      args: ["--api-key", "stored-arg-secret"],
+    };
+    const storedAgent = { ...baseAgent, adapterType: "openclaw_gateway", adapterConfig: storedAdapterConfig };
+    mockAgentService.getById.mockResolvedValue(storedAgent);
+    mockAgentService.list.mockResolvedValue([storedAgent]);
+    mockAgentService.update.mockResolvedValue(storedAgent);
+
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const detail = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+    const list = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+    expect(detail.status).toBe(200);
+    expect(list.status).toBe(200);
+    expect(detail.body.adapterConfig.devicePrivateKeyPem).toBe("***REDACTED***");
+    expect(list.body[0].adapterConfig.devicePrivateKeyPem).toBe("***REDACTED***");
+    expect(detail.body.adapterConfig.sessionKeyStrategy).toBe("issue");
+    expect(JSON.stringify([detail.body, list.body])).not.toMatch(/stored-device-key|stored-arg-secret/);
+
+    for (const adapterConfig of [
+      detail.body.adapterConfig,
+      { devicePrivateKeyPem: "***REDACTED***", timeoutSec: 60 },
+    ]) {
+      mockAgentService.update.mockClear();
+      const patchRes = await requestApp(app, (baseUrl) =>
+        request(baseUrl).patch(`/api/agents/${agentId}`).send({ adapterConfig }),
+      );
+      expect(patchRes.status).toBe(200);
+      const written = (mockAgentService.update.mock.calls[0]?.[1] as { adapterConfig?: Record<string, unknown> })
+        .adapterConfig;
+      expect(written?.devicePrivateKeyPem).toBe(pem);
+      if (adapterConfig === detail.body.adapterConfig) expect(written?.args).toEqual(storedAdapterConfig.args);
+      expect(JSON.stringify(written)).not.toContain("***REDACTED***");
+    }
+
+    mockAgentService.update.mockClear();
+    const switched = await requestApp(app, (baseUrl) =>
+      request(baseUrl).patch(`/api/agents/${agentId}`).send({ adapterType: "process", adapterConfig: detail.body.adapterConfig }),
+    );
+    expect(switched.status).toBe(422);
+    expect(JSON.stringify(switched.body)).toContain("redacted value");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  }, 20_000);
+
   it("redacts company agent list for authenticated company members without agent admin permission", async () => {
     mockAccessService.canUser.mockResolvedValue(false);
     mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
