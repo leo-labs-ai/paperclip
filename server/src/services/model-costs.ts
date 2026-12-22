@@ -101,6 +101,40 @@ export const CLAWROUTER_GPT_6_LUNA_PRICING: Readonly<{
   },
 };
 
+export const CLAWROUTER_CLAUDE_OPUS_5_6_PRICING: Readonly<{
+  pricingRef: string;
+  effectiveAt: string;
+  sources: readonly string[];
+  rates: ModelRates;
+}> = {
+  pricingRef: "anthropic-claude-opus-5-6-standard-2026-12-21",
+  effectiveAt: "2026-12-21",
+  sources: ["https://platform.claude.com/docs/en/models/opus-5-6/overview", "https://platform.claude.com/docs/en/about-claude/pricing"],
+  rates: {
+    inputMicrosPerMillion: 4_000_000,
+    cachedInputMicrosPerMillion: 200_000,
+    outputMicrosPerMillion: 20_000_000,
+    cacheWriteMultiplier: 2,
+  },
+};
+
+export const CLAWROUTER_CLAUDE_SONNET_5_6_PRICING: Readonly<{
+  pricingRef: string;
+  effectiveAt: string;
+  sources: readonly string[];
+  rates: ModelRates;
+}> = {
+  pricingRef: "anthropic-claude-sonnet-5-6-standard-2026-12-21",
+  effectiveAt: "2026-12-21",
+  sources: ["https://platform.claude.com/docs/en/models/sonnet-5-6/overview", "https://platform.claude.com/docs/en/about-claude/pricing"],
+  rates: {
+    inputMicrosPerMillion: 2_000_000,
+    cachedInputMicrosPerMillion: 100_000,
+    outputMicrosPerMillion: 10_000_000,
+    cacheWriteMultiplier: 2,
+  },
+};
+
 export const CLAWROUTER_CLAUDE_OPUS_5_5_PRICING: Readonly<{
   pricingRef: string;
   effectiveAt: string;
@@ -199,6 +233,14 @@ const MODEL_RATES: Array<{ match: RegExp; rates: ModelRates }> = [
   {
     match: /claude-mythos-5-2/i,
     rates: CLAWROUTER_CLAUDE_MYTHOS_5_2_PRICING.rates,
+  },
+  {
+    match: /claude-opus-5-6/i,
+    rates: CLAWROUTER_CLAUDE_OPUS_5_6_PRICING.rates,
+  },
+  {
+    match: /claude-sonnet-5-6/i,
+    rates: CLAWROUTER_CLAUDE_SONNET_5_6_PRICING.rates,
   },
   {
     match: /claude-opus-5-5/i,
