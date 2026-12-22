@@ -18,10 +18,10 @@ const BEDROCK_MODELS: AdapterModel[] = [
   { id: "global.anthropic.claude-fable-5-2", label: "Bedrock Fable 5.2" },
   { id: "global.anthropic.claude-opus-5-6", label: "Bedrock Opus 5.6" },
   { id: "global.anthropic.claude-sonnet-5-6", label: "Bedrock Sonnet 5.6" },
+  { id: "global.anthropic.claude-haiku-5-5", label: "Bedrock Haiku 5.5" },
   { id: "us.anthropic.claude-opus-5-5", label: "Bedrock Opus 5.5" },
   // Sonnet 5.5's documented Bedrock ID is dateless, like Opus 5.5.
   { id: "us.anthropic.claude-sonnet-5-5", label: "Bedrock Sonnet 5.5" },
-  { id: "global.anthropic.claude-haiku-5-5", label: "Bedrock Haiku 5.5" },
 ];
 
 let cached: { keyFingerprint: string; baseUrl: string; expiresAt: number; models: AdapterModel[] } | null = null;

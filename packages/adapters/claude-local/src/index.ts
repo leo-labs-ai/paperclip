@@ -43,9 +43,9 @@ export const models = [
   { id: "claude-mythos-5-2", label: "Claude Mythos 5.2" },
   { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
   { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
+  { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
   { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
   { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
-  { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
 ];
 
 export const agentConfigurationDoc = `# claude_local agent configuration
