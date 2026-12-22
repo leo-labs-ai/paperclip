@@ -16,6 +16,8 @@ const ANTHROPIC_API_VERSION = "2023-06-01";
 const BEDROCK_MODELS: AdapterModel[] = [
   // Anthropic documents Fable 5.2 and Haiku 5.5 on Bedrock only by their global inference profile IDs.
   { id: "global.anthropic.claude-fable-5-2", label: "Bedrock Fable 5.2" },
+  { id: "global.anthropic.claude-opus-5-6", label: "Bedrock Opus 5.6" },
+  { id: "global.anthropic.claude-sonnet-5-6", label: "Bedrock Sonnet 5.6" },
   { id: "us.anthropic.claude-opus-5-5", label: "Bedrock Opus 5.5" },
   // Sonnet 5.5's documented Bedrock ID is dateless, like Opus 5.5.
   { id: "us.anthropic.claude-sonnet-5-5", label: "Bedrock Sonnet 5.5" },
