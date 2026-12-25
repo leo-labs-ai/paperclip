@@ -117,8 +117,13 @@ function monthlyRetentionCutoff(nowMs: number, monthlyMonths: number): number {
   return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months, 1);
 }
 
+// What follows the prefix in a generated backup name: timestamp() or the older
+// ISO-like form, then the optional checkpoint UUID. Names chosen by hand differ.
+const GENERATED_BACKUP_NAME_REST =
+  /^-(?:\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})(?:-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?\.sql(?:\.gz)?$/;
+
 /**
- * Tiered backup pruning:
+ * Tiered backup pruning of generated backup names; other files are never touched:
  * - Daily tier: keep ALL backups from the last `dailyDays` days
  * - Weekly tier: keep the NEWEST backup per calendar week for `weeklyWeeks` weeks
  * - Monthly tier: keep the NEWEST backup per calendar month for `monthlyMonths` months
@@ -136,8 +141,8 @@ function pruneOldBackups(backupDir: string, retention: BackupRetentionPolicy, fi
   const entries: BackupEntry[] = [];
 
   for (const name of readdirSync(backupDir)) {
-    if (!name.startsWith(`${filenamePrefix}-`)) continue;
-    if (!name.endsWith(".sql") && !name.endsWith(".sql.gz")) continue;
+    if (!name.startsWith(filenamePrefix)) continue;
+    if (!GENERATED_BACKUP_NAME_REST.test(name.slice(filenamePrefix.length))) continue;
     const fullPath = resolve(backupDir, name);
     const stat = statSync(fullPath);
     entries.push({ name, fullPath, mtimeMs: stat.mtimeMs });
