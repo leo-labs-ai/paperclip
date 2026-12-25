@@ -15,6 +15,15 @@ describe("Claude model defaults", () => {
   });
 
   it.each([
+    "claude-opus-5-6",
+    "claude-opus-5-6[1m]",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-6[1m]",
+  ])("requires CLI 2.1.354 for %s", (model) => {
+    expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.354");
+  });
+
+  it.each([
     "claude-sonnet-5-5",
     "claude-sonnet-5-5[1m]",
     "us.anthropic.claude-sonnet-5-5",

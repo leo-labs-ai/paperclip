@@ -31,6 +31,8 @@ const RATES: Readonly<Record<string, TokenRatesUsdPerMillion>> = Object.freeze({
   "claude-sonnet-5-5": { input: 2, cachedInput: 0.1, output: 10 },
   "claude-sonnet-5-6": { input: 2, cachedInput: 0.1, output: 10 },
   "claude-opus-5-6": { input: 4, cachedInput: 0.2, output: 20 },
+  "claude-opus-5-6-200k": { input: 4, cachedInput: 0.2, output: 20 },
+  "clawrouter/claude-opus-5-6-200k": { input: 4, cachedInput: 0.2, output: 20 },
   // Assumes Bedrock global matches the Anthropic list price, as it did for Sonnet 4.6;
   // regional endpoints carry a 10% premium and are not priced here.
   "global.anthropic.claude-sonnet-5-5": { input: 2, cachedInput: 0.1, output: 10 },

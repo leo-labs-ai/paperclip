@@ -87,6 +87,7 @@ Operational fields:
 
 Notes:
 - Claude Fable 5.2 uses model ID \`claude-fable-5-2\` (Bedrock: \`global.anthropic.claude-fable-5-2\`) and requires Claude Code v2.1.321 or later.
+- Claude Opus 5.6 uses model ID \`claude-opus-5-6\` and Claude Sonnet 5.6 uses \`claude-sonnet-5-6\`; both require Claude Code v2.1.354 or later.
 - Claude Opus 5.5 uses model ID \`claude-opus-5-5\` and requires Claude Code v2.1.280 or later.
 - Claude Sonnet 5.5 uses model ID \`claude-sonnet-5-5\` and requires Claude Code v2.1.284 or later.
 - Claude Haiku 5.5 uses model ID \`claude-haiku-5-5\` (Bedrock: \`global.anthropic.claude-haiku-5-5\`) and requires Claude Code v2.1.293 or later.
