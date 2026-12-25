@@ -2948,6 +2948,63 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(tail?.text).toContain("fatal: provider crashed");
   });
 
+  it("reports the newest child stderr when the log is rewritten during failure reporting", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const logPath = path.join(stateDir, "run-stderr", "run-noisy-2.log");
+    const writeSpy = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+    const logs: Array<{ stream: string; text: string }> = [];
+    let emitStderr: ((chunk: string) => void) | undefined;
+    let lateChunkSent = false;
+    // The child is still alive while the failure is reported.
+    const sendLateChunk = () => {
+      if (lateChunkSent) return;
+      lateChunkSent = true;
+      emitStderr?.(`${"late output ".repeat(100)}\n`);
+    };
+    const realStat = fs.stat.bind(fs);
+    const statSpy = vi.spyOn(fs, "stat").mockImplementation((async (...args: Parameters<typeof fs.stat>) => {
+      const stat = await realStat(...args);
+      if (args[0] === logPath) sendLateChunk();
+      return stat;
+    }) as typeof fs.stat);
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options: AcpRuntimeOptions & AcpxAgentSpawnHooks) => ({
+        ...buildRuntime(),
+        ensureSession: async () => {
+          emitStderr = options.onAgentStderr;
+          const ending = "\nfatal: provider crashed\n";
+          emitStderr?.(`${"x".repeat(MAX_CAPTURE_BYTES - ending.length)}${ending}`);
+          throw new Error("session/new failed");
+        },
+      }) as never,
+    });
+    try {
+      const result = await execute({
+        runId: "run-noisy-2",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir },
+        context: {},
+        onLog: async (stream: "stdout" | "stderr", text: string) => {
+          if (text.includes("ACPX child stderr tail")) sendLateChunk();
+          logs.push({ stream, text });
+        },
+        onMeta: async () => {},
+      } as never);
+      expect(result.exitCode).toBe(1);
+    } finally {
+      statSpy.mockRestore();
+      writeSpy.mockRestore();
+    }
+
+    const runLog = await fs.readFile(logPath, "utf8");
+    expect(runLog.startsWith("[paperclip] Older ACPX child stderr dropped")).toBe(true);
+    const tail = logs.find((entry) => entry.stream === "stderr" && entry.text.includes("ACPX child stderr tail"));
+    expect(tail?.text.includes("\0")).toBe(false);
+    expect(tail?.text).toContain("fatal: provider crashed");
+  });
+
   it("routes reused warm-runtime stderr to the current run log", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
