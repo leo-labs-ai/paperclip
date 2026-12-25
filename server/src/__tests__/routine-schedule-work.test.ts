@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, applyPendingMigrations, companies, costEvents, createDb, routineRuns, routineTriggers, type Db } from "@paperclipai/db";
+import { agents, applyPendingMigrations, companies, costEvents, createDb, projects, routineRuns, routines, routineTriggers, type Db } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { routineService } from "../services/routines.js";
@@ -257,6 +257,32 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await service().runRoutine(routine.id, { source: "manual", triggerId: trigger.id });
     await vi.waitFor(() => expect(coordinator!.nextWakeAt()).toBe(Date.parse("2026-07-17T00:00:00Z")));
     await quiet();
+  });
+
+  it.each(["dispatch", "paused project"] as const)("keeps a schedule edited after the scheduler claimed it: %s", async path => {
+    const routine = await create();
+    if (path === "paused project") {
+      const [project] = await db.insert(projects).values({ companyId, name: "Paused project", pausedAt: new Date() }).returning();
+      await db.update(routines).set({ projectId: project.id }).where(eq(routines.id, routine.id));
+    }
+    const { trigger } = await service().createTrigger(routine.id, { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" }, {});
+    await db.update(routineTriggers).set({ nextRunAt: new Date("2026-07-16T12:00:00Z") }).where(eq(routineTriggers.id, trigger.id));
+    const stored = () => db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id)).then(rows => rows[0]!);
+    // The scheduler's first transaction records the run, after the claim has advanced the deadline.
+    const scheduler = service();
+    const transaction = db.transaction.bind(db);
+    let claimed: Date | null | undefined;
+    vi.spyOn(db, "transaction").mockImplementationOnce((async (...args: Parameters<Db["transaction"]>) => {
+      claimed = (await stored()).nextRunAt;
+      await service().updateTrigger(trigger.id, { cronExpression: "0 * * * *" }, {});
+      return transaction(...args);
+    }) as Db["transaction"]);
+    await scheduler.tickScheduledTriggers(new Date());
+    expect(claimed).toEqual(new Date("2026-07-17T00:00:00Z"));
+    expect(await db.select().from(routineRuns)).toHaveLength(1);
+    expect(await stored()).toMatchObject({
+      cronExpression: "0 * * * *", nextRunAt: new Date("2026-07-16T13:00:00Z"), lastFiredAt: expect.any(Date),
+    });
   });
 
   it.each(["archive", "remove"] as const)("disarms a company schedule after %s", async operation => {
