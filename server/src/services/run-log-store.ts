@@ -854,6 +854,8 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       await fs.rm(resolveWithin(basePath, handle.logRef), { force: true });
       await fs.rm(resolveWithin(basePath, `${handle.logRef}.gz`), { force: true });
       if (s3) await s3.provider.deleteObject({ objectKey: s3Key(handle.logRef), signal, allVersions: true });
+      // The archiver may have uploaded a copy and then refused to switch the run to it.
+      await s3Reader?.deleteObject?.({ objectKey: runLogArchiveKey(handle.logRef), signal });
     },
 
     async flushInflightMirrors() {
@@ -917,11 +919,16 @@ export function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
   };
 }
 
+/** The cold-archive key of the run whose local log is `logRef`, raw or compressed. */
+function runLogArchiveKey(logRef: string): string {
+  return `${logRef.replace(/\.ndjson(?:\.gz)?$/, "").replace("/", `/${RUN_LOG_OBJECT_NAMESPACE}/`)}.ndjson.gz`;
+}
+
 export function runLogBaseRef(handle: RunLogHandle): string {
   const ref = handle.store === "s3" ? handle.logRef.replace(/^([^/]+)\/run-logs\//, "$1/") : handle.logRef;
   const base = ["local_file", "missing", "s3"].includes(handle.store) ? ref.replace(/\.ndjson(?:\.gz)?$/, "") : ref.replace(/\.archive$/, "");
   if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(base) || base.split("/").some(part => part === "." || part === "..")) throw new Error("Invalid run log reference");
-  if (handle.store === "s3" && handle.logRef !== base.replace("/", "/run-logs/") + ".ndjson.gz") throw new Error("Invalid cold run log reference");
+  if (handle.store === "s3" && handle.logRef !== runLogArchiveKey(base)) throw new Error("Invalid cold run log reference");
   return base;
 }
 
@@ -974,6 +981,14 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
   };
 }
 
+/** Delete a cold run-log object, also one whose metadata was never saved. */
+export async function removeRunLogArchiveObject(input: { objectKey: string; signal?: AbortSignal }): Promise<void> {
+  const store = getRunLogArchiveObjectStore();
+  const metadata = await store?.find(input.objectKey);
+  if (store && metadata) await store.delete(metadata, { signal: input.signal, allVersions: true });
+  else await getRunLogArchiveStorageProvider().deleteObject({ ...input, allVersions: true });
+}
+
 let cachedStore: RunLogStore | null = null;
 
 export function getRunLogStore() {
@@ -986,12 +1001,7 @@ export function getRunLogStore() {
     basePath,
     s3: resolveRunLogS3(),
     s3Reader: {
-      async deleteObject(input) {
-        const store = getRunLogArchiveObjectStore();
-        const metadata = await store?.find(input.objectKey);
-        if (store && metadata) await store.delete(metadata, { signal: input.signal, allVersions: true });
-        else await getRunLogArchiveStorageProvider().deleteObject({ ...input, allVersions: true });
-      },
+      deleteObject: removeRunLogArchiveObject,
       async getObject(input) {
         const objectStore = getRunLogArchiveObjectStore();
         const metadata = await objectStore?.find(input.objectKey);

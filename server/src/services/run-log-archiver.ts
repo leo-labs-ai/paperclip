@@ -8,6 +8,7 @@ import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {
   prepareRunLogArchiveSource,
+  removeRunLogArchiveObject,
   resolveRunLogBasePath,
   type RunLogArchiveSource,
 } from "./run-log-store.js";
@@ -84,6 +85,8 @@ export interface RunLogArchiverDb {
    * row count (0 = another worker moved it or the run changed).
    */
   markMissing(runId: string, now: Date): Promise<number>;
+  /** False once the run's log was deleted, or the run itself. */
+  hasLog(runId: string): Promise<boolean>;
 }
 
 /** Durable object-storage port for immutable, company-scoped run-log archives. */
@@ -97,6 +100,8 @@ export interface RunLogArchiverStorage {
     contentLength: number;
     sha256: string;
   }): Promise<void>;
+  /** Delete an uploaded object, also one whose metadata was never saved. */
+  remove(objectKey: string): Promise<void>;
 }
 
 /** Filesystem port over the on-disk run-log tree. */
@@ -187,6 +192,22 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
   }
 
   /**
+   * After an upload the run was not switched to. If its log was deleted in the
+   * meantime, that deletion ran too early to find the object, so remove it here:
+   * a run without a log is never switched. Otherwise the object stays, because
+   * another worker may be about to switch the run to it; deleting the log later
+   * removes it too.
+   */
+  async function removeUploadOfDeletedLog(runId: string, objectKey: string): Promise<void> {
+    try {
+      if (await deps.db.hasLog(runId)) return;
+      await deps.storage.remove(objectKey);
+    } catch (err) {
+      log.warn({ err, runId, objectKey }, "run-log archive: could not remove the uploaded copy of a deleted log");
+    }
+  }
+
+  /**
    * Archive a single run end-to-end: gzip-if-needed → upload → head-verify →
    * flip DB tier → delete local. NEVER throws: a single run must not abort the
    * sweep. Outcomes:
@@ -251,6 +272,7 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
           { runId: row.id, objectKey: source.objectKey },
           "run-log archive: run changed or was moved during the upload; keeping local copy",
         );
+        await removeUploadOfDeletedLog(row.id, source.objectKey);
         return { outcome: "failed", freed: 0 };
       }
       await deps.files.removeArchivedFile(source.canonicalGzPath);
@@ -264,6 +286,7 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
         { err, runId: row.id, logRef: row.logRef },
         "run-log archive: upload/flip failed; keeping local copy, will retry next sweep",
       );
+      await removeUploadOfDeletedLog(row.id, source.objectKey);
       return { outcome: "failed", freed: 0 };
     } finally {
       body.destroy();
@@ -494,6 +517,14 @@ export function createDrizzleRunLogArchiverDb(db: Db): RunLogArchiverDb {
         .returning({ id: heartbeatRuns.id });
       return updated.length;
     },
+
+    async hasLog(runId) {
+      const rows = await db
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.logRef)));
+      return rows.length > 0;
+    },
   };
 }
 
@@ -553,8 +584,12 @@ export function createNodeRunLogArchiverFs(baseDir: string): RunLogArchiverFs {
 }
 
 /** Adapt the shared durable object store to the archiver's narrow storage port. */
-export function createObjectStoreRunLogArchiverStorage(store: ObjectStore): RunLogArchiverStorage {
+export function createObjectStoreRunLogArchiverStorage(
+  store: ObjectStore,
+  remove: RunLogArchiverStorage["remove"],
+): RunLogArchiverStorage {
   return {
+    remove,
     async put(input) {
       await store.put({
         companyId: input.companyId,
@@ -581,7 +616,7 @@ export function createRunLogArchiverFromRuntime(db: Db, config: Config): RunLogA
   });
   return createRunLogArchiver({
     db: createDrizzleRunLogArchiverDb(db),
-    storage: createObjectStoreRunLogArchiverStorage(objectStore),
+    storage: createObjectStoreRunLogArchiverStorage(objectStore, (objectKey) => removeRunLogArchiveObject({ objectKey })),
     files: createNodeRunLogArchiverFs(baseDir),
     config: resolveRunLogArchiverConfig(config),
     now: () => new Date(),

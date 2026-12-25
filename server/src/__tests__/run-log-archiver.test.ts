@@ -115,6 +115,9 @@ function fakeDb(rows: HeartbeatRunLogRow[]): RunLogArchiverDb {
       }
       return 0;
     },
+    async hasLog(runId) {
+      return rows.some((r) => r.id === runId && r.logRef !== null);
+    },
   };
 }
 
@@ -132,6 +135,7 @@ function fakeStorage(over?: Partial<RunLogArchiverStorage>): FakeStorage {
       const buf = body instanceof Readable ? await readStreamToBuffer(body) : Buffer.from(body);
       objects.set(objectKey, buf);
     }),
+    async remove(objectKey) { objects.delete(objectKey); },
     ...over,
   };
 }
@@ -957,6 +961,16 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     expect(await readLocal(logRef)).toBe("before\n");
   });
 
+  it("keeps the uploaded object when another worker archived the run during the upload", async () => {
+    const { logRef } = await seed();
+    const objectKey = `${logRef.replace("/", "/run-logs/")}.gz`;
+    const storage = interruptedStorage(() =>
+      db.update(heartbeatRuns).set({ logStore: "s3", logRef: objectKey }).where(eq(heartbeatRuns.id, RUN_ID)));
+    await archiver(PASSES.age, { storage }).runSweep();
+    expect([...storage.objects.keys()]).toEqual([objectKey]);
+    expect(await readRun()).toMatchObject({ logStore: "s3", logRef: objectKey });
+  });
+
   it("does not mark a log missing when its run was resumed since it was selected", async () => {
     const { logRef } = await seed();
     await fs.unlink(path.join(base, logRef));
@@ -1046,9 +1060,10 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     };
     const store = createObjectStoreRunLogArchiverStorage(createObjectStore({
       provider, metadata: createDrizzleDurableObjectMetadataStore(db), log: silentLog,
-    }));
+    }), async () => { throw new Error("not used"); });
     let uploads = 0;
     const storage: RunLogArchiverStorage = {
+      ...store,
       async put(input) {
         await store.put(input);
         if (++uploads > 1) return;
