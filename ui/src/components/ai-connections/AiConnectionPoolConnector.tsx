@@ -33,7 +33,7 @@ const configOf = ({ name, enabled, members, mode, thresholdPercent }: AiConnecti
 const emptyConfig = (): AiConnectionPoolConfig => ({ name: "AI connection pool", enabled: false, members: [], mode: "round_robin", thresholdPercent: 90 });
 function memberOf(account: AiManagedConnectionSummary): AiConnectionPoolMember {
   const profile: AiConnectionPoolMember["profile"] = account.provider === "openai" ? { provider: "codex", model: PAPERCLIP_RUNNER_DEFAULT_MODELS.codex }
-    : account.provider === "anthropic" ? { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5-5" }
+    : account.provider === "anthropic" ? { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5-6" }
     : account.provider === "xai" ? { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }
     : { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.6" };
   return { id: crypto.randomUUID(), binding: { mode: account.ownership === "shared" ? "shared" : "delegated", provider: account.provider, method: account.method, connectionId: account.id, grantId: account.grantId }, profile };
