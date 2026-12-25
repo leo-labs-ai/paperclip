@@ -81,7 +81,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     const backupDir = createTempDir("checkpoint-pg-dump-");
     const executable = path.join(backupDir, "pg-dump-fixture");
     fs.writeFileSync(executable, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n", { mode: 0o700 });
-    const history = path.join(backupDir, "paperclip-history.sql.gz");
+    const history = path.join(backupDir, "paperclip-20200101-000000.sql.gz");
     const historyBytes = gzipSync("SELECT 'history';");
     fs.writeFileSync(history, historyBytes);
     fs.utimesSync(history, new Date(0), new Date(0));
@@ -101,7 +101,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
       })).rejects.toBe(failure);
       expect(verified).toBe(1);
       expect(fs.readFileSync(history)).toEqual(historyBytes);
-      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz"))).toEqual(["paperclip-history.sql.gz"]);
+      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz"))).toEqual(["paperclip-20200101-000000.sql.gz"]);
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
       else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
@@ -174,6 +174,37 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     },
     30_000,
   );
+
+  it("prunes only filenames that a scheduled backup generates for the same prefix", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-backup-names-");
+    const scheduled = [
+      "paperclip-20200101-000000.sql.gz",
+      "paperclip-20200102-000000.sql",
+      "paperclip-20200103-000000-0b9f6c1e-5a55-4d0c-9a53-3f3b8f1f2a10.sql.gz",
+      "paperclip-2020-01-04T00-00-00.sql.gz",
+    ];
+    const handNamed = [
+      "paperclip-before-upgrade.sql.gz",
+      "paperclip-before-upgrade-20200101-000000.sql.gz",
+      "paperclip-20200101-000000-before-upgrade.sql.gz",
+      "paperclip-other.sql",
+    ];
+    for (const name of [...scheduled, ...handNamed]) {
+      fs.writeFileSync(path.join(backupDir, name), name);
+      fs.utimesSync(path.join(backupDir, name), new Date(0), new Date(0));
+    }
+
+    const result = await runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+    });
+
+    expect(fs.readdirSync(backupDir).sort()).toEqual([...handNamed, path.basename(result.backupFile)].sort());
+    expect(result.prunedCount).toBe(scheduled.length);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it(
     "backs up and restores large table payloads without materializing one giant string",
