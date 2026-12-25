@@ -431,23 +431,22 @@ const DELETE_METHOD = "DELETE" as never;
       // Deletion owns metadata/cleanup settlement. Overlap it with the locked
       // repair to prove renewal cannot revive a pointer or recreate its bytes.
       pauseRepair = true;
-      const repairing = transfers.getUploadUrl(principal, args, sessionId).then(uploadLink);
+      const repairing = expect(transfers.getUploadUrl(principal, args, sessionId)).rejects.toThrow("no longer authorized");
       await locked;
       const deleting = p.api(board, DELETE_METHOD, `/attachments/${attachmentId}`);
-      let overlappingRepair: Awaited<typeof repairing>;
       try {
         await vi.waitFor(async () => expect(await p.storage.headObject(f.companyId, renewed.objectKey)).toEqual({ exists: false }),
           { timeout: 5000, interval: 20 });
       } finally {
         releaseRepair();
-        [overlappingRepair] = await Promise.all([repairing, deleting]);
+        await Promise.all([repairing, deleting]);
       }
+      expect(await deleting).toEqual({ ok: true });
       const deleted = await current();
       expect(deleted).toMatchObject({ attachmentId, cleanedAt: expect.any(Date), cleanupVerifiedAt: expect.any(Date) });
       await expect(transfers.getUploadUrl(principal, args, sessionId)).rejects.toThrow();
       expect(await current()).toEqual(deleted);
       expect((await put(repair.url)).status).toBe(403);
-      expect((await put(overlappingRepair.url)).status).toBe(403);
       expect(await p.storage.headObject(f.companyId, deleted.objectKey)).toEqual({ exists: false });
     } finally { await p.cleanup(); }
   }, 60_000);

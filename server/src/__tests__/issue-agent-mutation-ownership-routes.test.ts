@@ -1519,6 +1519,33 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockIssueApprovalService.unlink).not.toHaveBeenCalled();
   });
 
+  it("keeps the attachment file when the database rejects the removal", async () => {
+    mockIssueService.removeAttachment.mockRejectedValue(new Error("transaction rolled back"));
+
+    const res = await request(await createApp(ownerActor())).delete("/api/attachments/attachment-1");
+
+    expect(res.status).toBe(500);
+    expect(mockStorageService.deleteObject).not.toHaveBeenCalled();
+  });
+
+  it("keeps the attachment file when another request already removed the attachment", async () => {
+    mockIssueService.removeAttachment.mockResolvedValue(null);
+
+    const res = await request(await createApp(ownerActor())).delete("/api/attachments/attachment-1");
+
+    expect(res.status).toBe(404);
+    expect(mockStorageService.deleteObject).not.toHaveBeenCalled();
+  });
+
+  it("deletes the attachment file after the database removal", async () => {
+    const res = await request(await createApp(ownerActor())).delete("/api/attachments/attachment-1");
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockStorageService.deleteObject).toHaveBeenCalledExactlyOnceWith(companyId, "issues/attachment-1/report.txt");
+    expect(mockIssueService.removeAttachment.mock.invocationCallOrder[0])
+      .toBeLessThan(mockStorageService.deleteObject.mock.invocationCallOrder[0]!);
+  });
+
   it("defaults agent-created root follow-up issues to inherit the current run workspace", async () => {
     mockProjectService.getById.mockResolvedValue({
       id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", companyId, visibility: "open",
