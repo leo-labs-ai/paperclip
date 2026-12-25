@@ -3,6 +3,7 @@ import type { Readable } from "node:stream";
 import path from "node:path";
 import { and, asc, eq, exists, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { createDb, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import type { Config } from "../config.js";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -354,7 +355,13 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
           // With no archive action left, one row is enough to tell whether the
           // company needs the warning below; the loop then archives nothing.
           const limit = budget > 0 && !failureCapReached() ? budget : 1;
-          const rows = await deps.db.selectCompanyArchivableOldestFirst(companyId, limit);
+          let rows: HeartbeatRunLogRow[];
+          try {
+            rows = await deps.db.selectCompanyArchivableOldestFirst(companyId, limit);
+          } catch (err) {
+            log.error({ err, companyId }, "run-log archiver: lookup failed for an over-budget company; going on with the next one");
+            continue;
+          }
           if (rows.length === 0) {
             log.warn(
               { companyId, bytes, budgetBytes: deps.config.companyBudgetBytes },
@@ -580,7 +587,8 @@ export function createNodeRunLogArchiverFs(baseDir: string): RunLogArchiverFs {
       const totals = new Map<string, number>();
       const companyDirs = await fs.readdir(baseDir, { withFileTypes: true }).catch(() => []);
       for (const companyEntry of companyDirs) {
-        if (!companyEntry.isDirectory()) continue;
+        // Company folders are named after the company id; anything else here is not ours.
+        if (!companyEntry.isDirectory() || !isUuidLike(companyEntry.name)) continue;
         const companyId = companyEntry.name;
         const companyDir = path.join(baseDir, companyId);
         let sum = 0;

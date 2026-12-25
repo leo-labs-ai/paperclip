@@ -42,6 +42,10 @@ const NOW = new Date("2026-07-08T10:00:00.000Z");
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const daysAgo = (n: number) => new Date(NOW.getTime() - n * MS_PER_DAY);
 
+// The over-budget pass only looks at folders named after a company id.
+const COMPANY_1 = "11111111-1111-4111-8111-111111111111";
+const COMPANY_2 = "22222222-2222-4222-8222-222222222222";
+
 const TERMINAL = new Set(["succeeded", "failed", "timed_out", "cancelled"]);
 const silentLog = { info: () => {}, warn: () => {}, error: () => {} };
 
@@ -298,21 +302,21 @@ describe("run-log-archiver fairness budget", () => {
   it("archives an over-budget company's oldest terminal runs until under budget; skips running; leaves other companies", async () => {
     const content = "same size payload for every run so gz sizes match\n";
     // company-1: 3 terminal (all recent → age gate would skip) + 1 running.
-    const oldest = await seedGzLog("company-1", "agent-1", "t-oldest", content);
-    const middle = await seedGzLog("company-1", "agent-1", "t-middle", content);
-    const newest = await seedGzLog("company-1", "agent-1", "t-newest", content);
-    const running = await seedGzLog("company-1", "agent-1", "r-running", content);
+    const oldest = await seedGzLog(COMPANY_1, "agent-1", "t-oldest", content);
+    const middle = await seedGzLog(COMPANY_1, "agent-1", "t-middle", content);
+    const newest = await seedGzLog(COMPANY_1, "agent-1", "t-newest", content);
+    const running = await seedGzLog(COMPANY_1, "agent-1", "r-running", content);
     // company-2: one terminal run, well under budget → untouched.
-    const other = await seedGzLog("company-2", "agent-9", "t-other", content);
+    const other = await seedGzLog(COMPANY_2, "agent-9", "t-other", content);
 
     const oneSize = (await fs.stat(path.join(base, oldest))).size;
 
     const rows = [
-      makeRow({ id: "t-oldest", logRef: oldest, finishedAt: daysAgo(3) }),
-      makeRow({ id: "t-middle", logRef: middle, finishedAt: daysAgo(2) }),
-      makeRow({ id: "t-newest", logRef: newest, finishedAt: daysAgo(1) }),
-      makeRow({ id: "r-running", logRef: running, status: "running", finishedAt: null }),
-      makeRow({ id: "t-other", companyId: "company-2", agentId: "agent-9", logRef: other, finishedAt: daysAgo(1) }),
+      makeRow({ id: "t-oldest", companyId: COMPANY_1, logRef: oldest, finishedAt: daysAgo(3) }),
+      makeRow({ id: "t-middle", companyId: COMPANY_1, logRef: middle, finishedAt: daysAgo(2) }),
+      makeRow({ id: "t-newest", companyId: COMPANY_1, logRef: newest, finishedAt: daysAgo(1) }),
+      makeRow({ id: "r-running", companyId: COMPANY_1, logRef: running, status: "running", finishedAt: null }),
+      makeRow({ id: "t-other", companyId: COMPANY_2, agentId: "agent-9", logRef: other, finishedAt: daysAgo(1) }),
     ];
 
     const storage = fakeStorage();
@@ -355,22 +359,22 @@ describe("run-log-archiver failure budgeting (Fix 4)", () => {
     // pass with nothing. Failures must not consume budget, so the older
     // age-archivable run in another company still gets archived this sweep.
     const content = "payload for sizing\n";
-    const stuck1 = await seedGzLog("company-1", "agent-1", "stuck-1", content);
-    const stuck2 = await seedGzLog("company-1", "agent-1", "stuck-2", content);
+    const stuck1 = await seedGzLog(COMPANY_1, "agent-1", "stuck-1", content);
+    const stuck2 = await seedGzLog(COMPANY_1, "agent-1", "stuck-2", content);
     const oneSize = (await fs.stat(path.join(base, stuck1))).size;
-    const ageRef = await seedGzLog("company-2", "agent-2", "age-1", content);
+    const ageRef = await seedGzLog(COMPANY_2, "agent-2", "age-1", content);
 
     const rows = [
-      makeRow({ id: "stuck-1", logRef: stuck1, finishedAt: daysAgo(1) }),
-      makeRow({ id: "stuck-2", logRef: stuck2, finishedAt: daysAgo(1) }),
-      makeRow({ id: "age-1", companyId: "company-2", agentId: "agent-2", logRef: ageRef, finishedAt: daysAgo(40) }),
+      makeRow({ id: "stuck-1", companyId: COMPANY_1, logRef: stuck1, finishedAt: daysAgo(1) }),
+      makeRow({ id: "stuck-2", companyId: COMPANY_1, logRef: stuck2, finishedAt: daysAgo(1) }),
+      makeRow({ id: "age-1", companyId: COMPANY_2, agentId: "agent-2", logRef: ageRef, finishedAt: daysAgo(40) }),
     ];
 
     const storage = fakeStorage();
     const okPut = storage.put;
     // company-1 uploads always verify-fail; company-2 verifies normally.
     storage.put = vi.fn(async (input) => {
-      if (input.companyId === "company-1") {
+      if (input.companyId === COMPANY_1) {
         throw new Error("durable object verification failed");
       }
       return okPut(input);
@@ -1121,6 +1125,30 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     expect(await sweep()).toMatchObject({ examined: 1, fairnessArchived: 1 });
     expect(warn).not.toHaveBeenCalled();
     expect(storage.objects.size).toBe(1);
+  });
+
+  it("ignores folders that are not company ids", async () => {
+    const { companyId } = await seed({ finishedAt: hoursAgo(2) });
+    await fs.mkdir(path.join(base, "backup", "agent"), { recursive: true });
+    await fs.writeFile(path.join(base, "backup", "agent", "old.ndjson"), "copy of a log\n");
+    expect([...await createNodeRunLogArchiverFs(base).computeCompanyHotBytes()]).toEqual([[companyId, "before\n".length]]);
+  });
+
+  it("still reports a later over-budget company when the lookup for an earlier one fails", async () => {
+    const { companyId } = await seed({ finishedAt: hoursAgo(2) });
+    const warn = vi.fn();
+    const error = vi.fn();
+    // Postgres refuses this id, so the real lookup fails.
+    await archiver(PASSES["over budget"], {
+      log: { ...silentLog, warn, error },
+      files: { computeCompanyHotBytes: async () => new Map([["not-a-company", 9], [companyId, 7]]) },
+    }).runSweep();
+    expect(error.mock.calls).toEqual([
+      [{ err: expect.anything(), companyId: "not-a-company" }, expect.stringContaining("lookup failed")],
+    ]);
+    expect(warn.mock.calls).toEqual([
+      [{ companyId, bytes: 7, budgetBytes: 0 }, expect.stringContaining("over its run-log budget")],
+    ]);
   });
 
   // Known limit: an upload that was refused at the switch stays under the run's one
