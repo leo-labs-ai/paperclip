@@ -2,6 +2,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectVersionsCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { createHash } from "node:crypto";
@@ -36,14 +37,16 @@ function provider(endpoint = "https://objects.example.test") {
   });
 }
 
-/** Returns a version id for every upload, then answers 501 to any request that names one. */
+/** Returns a version id with every answer, but answers 501 to any request that names or lists versions. */
 function fakeR2() {
   const objects = new Map<string, Buffer>();
-  send.mockImplementation(async (command: PutObjectCommand | HeadObjectCommand | GetObjectCommand | DeleteObjectCommand) => {
-    const key = command.input.Key!;
-    if ("VersionId" in command.input && command.input.VersionId) {
+  send.mockImplementation(async (
+    command: PutObjectCommand | HeadObjectCommand | GetObjectCommand | DeleteObjectCommand | ListObjectVersionsCommand,
+  ) => {
+    if (command instanceof ListObjectVersionsCommand || ("VersionId" in command.input && command.input.VersionId)) {
       throw Object.assign(new Error("UnknownError"), { name: "Unknown", $metadata: { httpStatusCode: 501 } });
     }
+    const key = command.input.Key!;
     if (command instanceof PutObjectCommand) {
       if (command.input.IfNoneMatch === "*" && objects.has(key)) {
         throw Object.assign(new Error("precondition failed"), {
@@ -63,6 +66,7 @@ function fakeR2() {
     return {
       ETag: '"etag-1"',
       ContentLength: body.length,
+      VersionId: "r2-version-1",
       ...(command instanceof GetObjectCommand ? { Body: Readable.from([body]) } : {}),
     };
   });
@@ -180,8 +184,37 @@ describe("S3 storage provider", () => {
     expect(objects.size).toBe(0);
   });
 
+  it("reads, heads and deletes on R2 without a version, even when the caller holds one", async () => {
+    const objects = fakeR2();
+    const body = Buffer.from("run log bytes");
+    objects.set("prod/company-1/run-logs/run-1.ndjson.gz", body);
+    const storage = provider(R2_ENDPOINT);
+    const input = { objectKey: "company-1/run-logs/run-1.ndjson.gz", version: "version-from-another-store" };
+
+    const read = await storage.getObject(input);
+    expect(await buffer(read.stream)).toEqual(body);
+    expect(read.version).toBeUndefined();
+    const head = await storage.headObject(input);
+    expect(head).toMatchObject({ exists: true, contentLength: body.length });
+    expect(head.version).toBeUndefined();
+    await storage.deleteObject(input);
+    expect(objects.size).toBe(0);
+  });
+
+  it("deletes all versions on R2 with one plain delete of the exact key", async () => {
+    const objects = fakeR2();
+    objects.set("prod/company-1/run-logs/run-1.ndjson.gz", Buffer.from("a"));
+    objects.set("prod/company-1/run-logs/run-1.ndjson.gz.other", Buffer.from("b"));
+
+    await provider(R2_ENDPOINT).deleteObject({ objectKey: "company-1/run-logs/run-1.ndjson.gz", allVersions: true });
+
+    expect([...objects.keys()]).toEqual(["prod/company-1/run-logs/run-1.ndjson.gz.other"]);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ["https://account-1.r2.cloudflarestorage.com", undefined],
+    ["https://account-1.r2.cloudflarestorage.com.", undefined],
     ["https://account-1.eu.r2.cloudflarestorage.com", undefined],
     ["https://s3.us-east-1.amazonaws.com", "version-1"],
     ["https://r2.cloudflarestorage.com.example.test", "version-1"],
