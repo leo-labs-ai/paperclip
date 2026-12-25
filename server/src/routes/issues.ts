@@ -5986,7 +5986,7 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean; observedStopFingerprint?: string } = {},
+    options: { allowVisibleIssueWrite?: boolean; observedStopFingerprint?: string; keepLiveExecutionLock?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6107,11 +6107,9 @@ export function issueRoutes(
     }
     const runId = requireAgentRunId(req, res);
     if (!runId) return false;
-    const ownership = await svc.assertCheckoutOwner(
-      issue.id,
-      actorAgentId,
-      runId,
-    );
+    const ownership = options.keepLiveExecutionLock
+      ? await svc.assertCheckoutOwner(issue.id, actorAgentId, runId, { keepLiveExecutionLock: true })
+      : await svc.assertCheckoutOwner(issue.id, actorAgentId, runId);
     if (ownership.adoptedFromRunId) {
       const actor = getActorInfo(req);
       await logActivity(db, {
@@ -17449,7 +17447,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!existing) return;
-    if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
+    if (!(await assertAgentIssueMutationAllowed(req, res, existing, { keepLiveExecutionLock: true }))) return;
     const actorRunId = requireAgentRunId(req, res);
     if (req.actor.type === "agent" && !actorRunId) return;
 

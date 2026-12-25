@@ -14,6 +14,7 @@ import {
   issueComments,
   issueRelations,
   issues,
+  nativeRunFinalizations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -22,6 +23,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { issueService } from "../services/issues.js";
+import { createSystemRecovery } from "../services/system-recovery-state.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -47,6 +49,7 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
     await db.delete(issueComments);
     await db.delete(issueRelations);
     await db.delete(activityLog);
+    await db.delete(nativeRunFinalizations);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
@@ -300,6 +303,156 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       executionRunId: null,
       executionLockedAt: null,
     });
+  });
+
+  async function seedRunLockedIssue(input: {
+    status: "todo" | "in_progress" | "in_review" | "done";
+    checkoutLock: "own" | "other" | "failed" | null;
+    executionLock: "own" | "other";
+    otherRunStatus?: "queued" | "running" | "failed";
+    assigned?: boolean;
+  }) {
+    const seeded = await seedCompanyAgentAndRuns();
+    const { companyId, agentId, failedRunId, currentRunId } = seeded;
+    const otherRunId = randomUUID();
+    const issueId = randomUUID();
+    const otherRunStatus = input.otherRunStatus ?? "running";
+    await db.insert(heartbeatRuns).values({
+      id: otherRunId,
+      companyId,
+      agentId,
+      status: otherRunStatus,
+      invocationSource: "assignment",
+      ...(otherRunStatus === "failed" ? { finishedAt: new Date() } : {}),
+    });
+    const lockRunIds = { own: currentRunId, other: otherRunId, failed: failedRunId };
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Locked by a run",
+      status: input.status,
+      priority: "medium",
+      assigneeAgentId: input.assigned === false ? null : agentId,
+      checkoutRunId: input.checkoutLock && lockRunIds[input.checkoutLock],
+      executionRunId: lockRunIds[input.executionLock],
+      executionAgentNameKey: "codexcoder",
+      executionLockedAt: new Date(),
+      ...(input.status === "done" ? { completedAt: new Date() } : {}),
+    });
+    const readIssue = () => db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+    const readReleases = () => db.select().from(activityLog).where(eq(activityLog.action, "issue.released"));
+    return { ...seeded, otherRunId, issueId, readIssue, readReleases };
+  }
+
+  it.each([
+    { name: "a todo issue claimed by a running run", status: "todo", checkoutLock: null, executionLock: "other" },
+    { name: "a todo issue claimed by a queued run", status: "todo", checkoutLock: null, executionLock: "other", otherRunStatus: "queued" },
+    { name: "an in_review issue checked out by a running run", status: "in_review", checkoutLock: "other", executionLock: "own" },
+    { name: "a done issue still locked by a running run", status: "done", checkoutLock: "other", executionLock: "other" },
+    { name: "an in_progress issue whose execution lock is another run's", status: "in_progress", checkoutLock: "own", executionLock: "other" },
+  ] as const)("does not let a run release $name", async (lock) => {
+    const { companyId, agentId, currentRunId, otherRunId, issueId, readIssue, readReleases } =
+      await seedRunLockedIssue(lock);
+    const before = await readIssue();
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toMatchObject({ issueId, actorRunId: currentRunId, executionRunId: before.executionRunId });
+    expect([before.checkoutRunId, before.executionRunId]).toContain(otherRunId);
+    expect(await readIssue()).toEqual(before);
+    expect(await readReleases()).toHaveLength(0);
+  });
+
+  it.each(["queued", "running"] as const)("does not let release adopt a %s run's execution lock from a failed checkout", async (otherRunStatus) => {
+    const { companyId, agentId, failedRunId, currentRunId, otherRunId, issueId, readIssue, readReleases } =
+      await seedRunLockedIssue({ status: "in_progress", checkoutLock: "failed", executionLock: "other", otherRunStatus });
+    const before = await readIssue();
+    expect(before).toMatchObject({ checkoutRunId: failedRunId, executionRunId: otherRunId });
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toMatchObject({ issueId, actorRunId: currentRunId, executionRunId: otherRunId });
+    expect(await readIssue()).toEqual(before);
+    expect(await readReleases()).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.checkout_lock_adopted"))).toHaveLength(0);
+  });
+
+  it("still lets a PATCH adopt a failed checkout while a queued run holds the execution lock", async () => {
+    const { companyId, agentId, currentRunId, issueId, readIssue } =
+      await seedRunLockedIssue({ status: "in_progress", checkoutLock: "failed", executionLock: "other", otherRunStatus: "queued" });
+    await db.update(heartbeatRuns)
+      .set({ contextSnapshot: { issueId } })
+      .where(eq(heartbeatRuns.id, currentRunId));
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .patch(`/api/issues/${issueId}`)
+      .send({ title: "Adopted by PATCH" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await readIssue()).toMatchObject({ checkoutRunId: currentRunId, executionRunId: currentRunId });
+  });
+
+  it("does not let a run release an unassigned issue another run holds", async () => {
+    const { agentId, currentRunId, issueId, readIssue } =
+      await seedRunLockedIssue({ status: "todo", checkoutLock: null, executionLock: "other", assigned: false });
+    const before = await readIssue();
+
+    await expect(issueService(db).release(issueId, agentId, currentRunId)).rejects.toMatchObject({ status: 409 });
+    expect(await readIssue()).toEqual(before);
+  });
+
+  it("releases a todo issue whose execution run already ended", async () => {
+    const { companyId, agentId, currentRunId, issueId, readIssue } =
+      await seedRunLockedIssue({ status: "todo", checkoutLock: null, executionLock: "other", otherRunStatus: "failed" });
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await readIssue()).toMatchObject({ status: "todo", assigneeAgentId: null, checkoutRunId: null, executionRunId: null });
+  });
+
+  it("keeps a todo issue locked while a native run's stop is unconfirmed", async () => {
+    const { companyId, agentId, currentRunId, otherRunId, issueId, readIssue } =
+      await seedRunLockedIssue({ status: "todo", checkoutLock: null, executionLock: "other", otherRunStatus: "failed" });
+    await db.update(heartbeatRuns)
+      .set({ runtimeMode: "native", nativeIssueId: issueId })
+      .where(eq(heartbeatRuns.id, otherRunId));
+    await db.insert(nativeRunFinalizations).values({
+      companyId,
+      issueId,
+      runId: otherRunId,
+      phase: "terminal_failure",
+      failureCode: "native_restart_recovery_blocked",
+      failureDetail: { systemRecovery: { ...createSystemRecovery(otherRunId), state: "exhausted" } },
+    });
+    const before = await readIssue();
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(await readIssue()).toEqual(before);
+  });
+
+  it("lets the board release an issue a running run holds", async () => {
+    const { companyId, issueId, readIssue } =
+      await seedRunLockedIssue({ status: "in_progress", checkoutLock: "other", executionLock: "other" });
+
+    const res = await request(createApp(boardActor(companyId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await readIssue()).toMatchObject({ status: "todo", assigneeAgentId: null, checkoutRunId: null, executionRunId: null });
   });
 
   it("lets the current assignee recover a timed_out stale checkout owner during PATCH", async () => {

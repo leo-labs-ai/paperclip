@@ -2233,7 +2233,8 @@ async function startServerWithDatabaseTeardown(
         "run-log cold-archive sweeper enabled",
       );
       registerRetentionSweepWork(deliveryWork, DELIVERY_QUEUES.runLogArchive, {
-        bootDelayMs: 30_000,
+        // Leave the start of the server alone: a sweep reads and compresses files.
+        bootDelayMs: 120_000,
         intervalMs: config.runLogSweepIntervalMs,
         runSweep: archiver.runSweep,
       });
@@ -2244,7 +2245,7 @@ async function startServerWithDatabaseTeardown(
   // stops is unbounded. It is still an irreversible rewrite of stored rows, so
   // it gets an explicit off switch the way the archiver does — an operator who
   // wants those output tails kept must be able to stop the sweeper without
-  // editing code. The 60s boot deadline is staggered after the archiver's 30s
+  // editing code. The 60s boot deadline is staggered before the archiver's 120s
   // deadline so two detoast-heavy sweeps don't collide on a cold start.
   if (!config.runResultRetentionEnabled) {
     logger.info({}, "heartbeat result retention sweeper disabled");
