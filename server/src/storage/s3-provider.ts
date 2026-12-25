@@ -42,6 +42,15 @@ function buildKey(prefix: string, objectKey: string): string {
   return `${prefix}/${objectKey}`;
 }
 
+/**
+ * R2 has no object versions. It can still return a version id for an upload,
+ * then answers 501 to any request that names one.
+ */
+function isCloudflareR2(endpoint: string | undefined): boolean {
+  if (!endpoint) return false;
+  return new URL(endpoint).hostname.endsWith(".r2.cloudflarestorage.com");
+}
+
 async function toReadableStream(body: unknown): Promise<Readable> {
   if (!body) throw notFound("Object not found");
   if (body instanceof Readable) return body;
@@ -135,6 +144,9 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   if (!region) throw unprocessable("S3 storage region is required");
 
   const prefix = normalizePrefix(config.prefix);
+  const supportsVersions = !isCloudflareR2(config.endpoint);
+  // Callers send a returned version back on later requests and store it.
+  const usableVersion = (versionId: string | undefined) => supportsVersions ? versionId : undefined;
   const client = new S3Client({
     region,
     endpoint: config.endpoint,
@@ -289,7 +301,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         const output = Buffer.isBuffer(input.body) ? await sendThroughStorageOutage(send, input.signal) : await send();
         return {
           etag: output.ETag,
-          version: output.VersionId,
+          version: usableVersion(output.VersionId),
           checksumSha256: output.ChecksumSHA256 ?? input.checksumSha256,
         };
       } catch (err) {
@@ -333,7 +345,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentType: output.ContentType,
           contentLength: output.ContentLength,
           etag: output.ETag,
-          version: output.VersionId,
+          version: usableVersion(output.VersionId),
           checksumSha256: output.ChecksumSHA256,
           lastModified: toDate(output.LastModified),
         };
@@ -362,7 +374,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentType: output.ContentType,
           contentLength: output.ContentLength,
           etag: output.ETag,
-          version: output.VersionId,
+          version: usableVersion(output.VersionId),
           checksumSha256: output.ChecksumSHA256,
           lastModified: toDate(output.LastModified),
         };
