@@ -8,7 +8,9 @@ import {
   agentConfigRevisions,
   agents,
   agentWakeupRequests,
+  assets,
   builtInManagedResources,
+  caseAttachments,
   cases,
   companies,
   companySkillVersions,
@@ -17,6 +19,7 @@ import {
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  issueAttachments,
   issues,
   principalPermissionGrants,
   routines,
@@ -95,6 +98,7 @@ describeEmbeddedPostgres("companyService", () => {
     await db.delete(companyMemberships);
     await db.delete(cases);
     await db.delete(issues);
+    await db.delete(assets);
     await db.delete(companies);
   });
 
@@ -128,6 +132,30 @@ describeEmbeddedPostgres("companyService", () => {
       .toEqual(["manual", "company_paused"]);
     await lifecycleWorker.sweep();
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0].lifecycleHolds).toEqual(["manual"]);
+  });
+
+  it.each(["replaced", "cleared"])("keeps attachments that share the asset of a %s logo", async (change) => {
+    const [company] = await db.insert(companies).values({ name: "Shared logo", issuePrefix: "LOG" }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Pick a logo" }).returning();
+    const [companyCase] = await db.insert(cases).values({ companyId: company.id, caseNumber: 1, identifier: "LOG-C1",
+      caseType: "design", title: "Logo options" }).returning();
+    const [issueAsset, caseAsset, uploadedLogo, lastLogo] = await db.insert(assets).values(
+      ["issue", "case", "logo", "last"].map((name) => ({ companyId: company.id, provider: "local_disk",
+        objectKey: `logos/${name}.png`, contentType: "image/png", byteSize: 1, sha256: name }))).returning();
+    await db.insert(issueAttachments).values({ companyId: company.id, issueId: issue.id, assetId: issueAsset.id });
+    await db.insert(caseAttachments).values({ companyId: company.id, caseId: companyCase.id, assetId: caseAsset.id });
+    const service = companyService(db);
+
+    for (const logo of [issueAsset, caseAsset, uploadedLogo]) {
+      await service.update(company.id, { logoAssetId: logo.id });
+      if (change === "cleared") await service.update(company.id, { logoAssetId: null });
+    }
+    if (change === "replaced") await service.update(company.id, { logoAssetId: lastLogo.id });
+
+    const remaining = (await db.select({ id: assets.id }).from(assets)).map((asset) => asset.id);
+    expect(remaining.sort()).toEqual([issueAsset.id, caseAsset.id, lastLogo.id].sort());
+    expect(await db.select().from(issueAttachments)).toHaveLength(1);
+    expect(await db.select().from(caseAttachments)).toHaveLength(1);
   });
 
   it("does not auto-provision bundled built-in agents for a freshly created company", async () => {

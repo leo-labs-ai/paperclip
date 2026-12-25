@@ -13,7 +13,7 @@ import { deleteCompany } from "./company-deletion.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
-import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNull, lt, notExists, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companies,
@@ -21,6 +21,8 @@ import {
   assets,
   agents,
   agentWakeupRequests,
+  caseAttachments,
+  issueAttachments,
   issues,
   heartbeatRuns,
   costEvents,
@@ -424,7 +426,12 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         }
 
         if (logoAssetId !== undefined && existing.logoAssetId && existing.logoAssetId !== logoAssetId) {
-          await tx.delete(assets).where(eq(assets.id, existing.logoAssetId));
+          // Attachments cascade with their asset, so keep one that is still attached.
+          await tx.delete(assets).where(and(
+            eq(assets.id, existing.logoAssetId),
+            notExists(tx.select().from(issueAttachments).where(eq(issueAttachments.assetId, assets.id))),
+            notExists(tx.select().from(caseAttachments).where(eq(caseAttachments.assetId, assets.id))),
+          ));
         }
 
         if (data.budgetMonthlyCents !== undefined) {
