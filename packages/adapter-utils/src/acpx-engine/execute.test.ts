@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -51,7 +52,7 @@ import {
   ACPX_STALLED_TOOL_TIMEOUT_MS,
 } from "./constants.js";
 import { sessionCodec } from "./session-codec.js";
-import { resolvePaperclipInstanceRootForAdapter, runChildProcess } from "../server-utils.js";
+import { MAX_CAPTURE_BYTES, resolvePaperclipInstanceRootForAdapter, runChildProcess } from "../server-utils.js";
 import { createPromptContextFixture } from "../test-fixtures/prompt-context.js";
 import { setExpensiveWorkspaceGitExecutor } from "../git-workspace-sync.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
@@ -2897,6 +2898,170 @@ describe("shared ACPX engine runtime behavior", () => {
     const runLog = await fs.readFile(path.join(stateDir, "run-stderr", "run-nes-close-1.log"), "utf8");
     expect(runLog).toContain("nes/close");
     expect(runLog).toContain("some genuine crash");
+  });
+
+  it("bounds the child stderr log of a noisy run and keeps the newest output", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const logPath = path.join(stateDir, "run-stderr", "run-noisy-1.log");
+    const filler = "noisy provider output ".repeat(3_000);
+    const rewrites: Array<{ index: number; log: string }> = [];
+    const writeSpy = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+    const logs: Array<{ stream: string; text: string }> = [];
+    let largestLogBytes = 0;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options: AcpRuntimeOptions & AcpxAgentSpawnHooks) => ({
+        ...buildRuntime(),
+        ensureSession: async () => {
+          options.onAgentStderr?.("first line of the run\n");
+          let previousBytes = 0;
+          for (let index = 0; index * filler.length < 3 * MAX_CAPTURE_BYTES; index += 1) {
+            options.onAgentStderr?.(`<chunk ${index}> ${filler}\n`);
+            const { size } = await fs.stat(logPath);
+            largestLogBytes = Math.max(largestLogBytes, size);
+            if (size < previousBytes) rewrites.push({ index, log: await fs.readFile(logPath, "utf8") });
+            previousBytes = size;
+          }
+          options.onAgentStderr?.("fatal: provider crashed\n");
+          throw new Error("session/new failed");
+        },
+      }) as never,
+    });
+    try {
+      const result = await execute({
+        runId: "run-noisy-1",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir },
+        context: {},
+        onLog: async (stream: "stdout" | "stderr", text: string) => {
+          logs.push({ stream, text });
+        },
+        onMeta: async () => {},
+      } as never);
+      expect(result.exitCode).toBe(1);
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    expect(largestLogBytes).toBeLessThanOrEqual(MAX_CAPTURE_BYTES);
+    // Each rewrite keeps the chunk that caused it and the output just before it.
+    expect(rewrites.length).toBeGreaterThan(1);
+    for (const { index, log } of rewrites) {
+      expect(log.includes(`<chunk ${index - 1}> `)).toBe(true);
+      expect(log.endsWith(`<chunk ${index}> ${filler}\n`)).toBe(true);
+    }
+    const runLog = await fs.readFile(logPath, "utf8");
+    expect(runLog.startsWith("[paperclip] Older ACPX child stderr dropped")).toBe(true);
+    expect(runLog).not.toContain("first line of the run");
+    expect(runLog.length).toBeGreaterThan(MAX_CAPTURE_BYTES / 4);
+    expect(runLog.endsWith("fatal: provider crashed\n")).toBe(true);
+    const tail = logs.find((entry) => entry.stream === "stderr" && entry.text.includes("ACPX child stderr tail"));
+    expect(tail?.text).toContain("fatal: provider crashed");
+  });
+
+  it("reports the newest child stderr when the log is rewritten during failure reporting", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const logPath = path.join(stateDir, "run-stderr", "run-noisy-2.log");
+    const writeSpy = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+    const logs: Array<{ stream: string; text: string }> = [];
+    let emitStderr: ((chunk: string) => void) | undefined;
+    let lateChunkSent = false;
+    // The child is still alive while the failure is reported.
+    const sendLateChunk = () => {
+      if (lateChunkSent) return;
+      lateChunkSent = true;
+      emitStderr?.(`${"late output ".repeat(100)}\n`);
+    };
+    const realStat = fs.stat.bind(fs);
+    const statSpy = vi.spyOn(fs, "stat").mockImplementation((async (...args: Parameters<typeof fs.stat>) => {
+      const stat = await realStat(...args);
+      if (args[0] === logPath) sendLateChunk();
+      return stat;
+    }) as typeof fs.stat);
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options: AcpRuntimeOptions & AcpxAgentSpawnHooks) => ({
+        ...buildRuntime(),
+        ensureSession: async () => {
+          emitStderr = options.onAgentStderr;
+          const ending = "\nfatal: provider crashed\n";
+          emitStderr?.(`${"x".repeat(MAX_CAPTURE_BYTES - ending.length)}${ending}`);
+          throw new Error("session/new failed");
+        },
+      }) as never,
+    });
+    try {
+      const result = await execute({
+        runId: "run-noisy-2",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir },
+        context: {},
+        onLog: async (stream: "stdout" | "stderr", text: string) => {
+          if (text.includes("ACPX child stderr tail")) sendLateChunk();
+          logs.push({ stream, text });
+        },
+        onMeta: async () => {},
+      } as never);
+      expect(result.exitCode).toBe(1);
+    } finally {
+      statSpy.mockRestore();
+      writeSpy.mockRestore();
+    }
+
+    const runLog = await fs.readFile(logPath, "utf8");
+    expect(runLog.startsWith("[paperclip] Older ACPX child stderr dropped")).toBe(true);
+    const tail = logs.find((entry) => entry.stream === "stderr" && entry.text.includes("ACPX child stderr tail"));
+    expect(tail?.text.includes("\0")).toBe(false);
+    expect(tail?.text).toContain("fatal: provider crashed");
+  });
+
+  it("keeps live child stderr when the full log cannot be read for its rewrite", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const logPath = path.join(stateDir, "run-stderr", "run-unreadable-1.log");
+    await fs.mkdir(path.dirname(logPath), { recursive: true });
+    await fs.writeFile(logPath, "x".repeat(MAX_CAPTURE_BYTES));
+    let runtimeOptions: (AcpRuntimeOptions & AcpxAgentSpawnHooks) | undefined;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options) => {
+        runtimeOptions = options;
+        return buildRuntime() as never;
+      },
+    });
+    await execute({
+      runId: "run-unreadable-1",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+
+    const writes: string[] = [];
+    const writeSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    const realOpen = fsSync.openSync.bind(fsSync);
+    const openSpy = vi.spyOn(fsSync, "openSync").mockImplementation((file, flags, mode) => {
+      if (file === logPath && flags === "r") throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      return realOpen(file, flags, mode);
+    });
+    let refusedReads = 0;
+    try {
+      runtimeOptions?.onAgentStderr?.("first live line\n");
+      runtimeOptions?.onAgentStderr?.("second live line\n");
+      refusedReads = openSpy.mock.calls.filter(([file]) => file === logPath).length;
+    } finally {
+      openSpy.mockRestore();
+      writeSpy.mockRestore();
+    }
+    expect(refusedReads).toBe(2);
+    expect(writes.join("")).toBe("first live line\nsecond live line\n");
+    expect((await fs.stat(logPath)).size).toBe(MAX_CAPTURE_BYTES);
   });
 
   it("routes reused warm-runtime stderr to the current run log", async () => {

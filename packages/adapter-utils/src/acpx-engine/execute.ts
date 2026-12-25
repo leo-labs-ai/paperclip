@@ -69,6 +69,8 @@ import {
   describeWorkspaceRestoreFailure,
 } from "../workspace-restore-merge.js";
 import {
+  MAX_CAPTURE_BYTES,
+  appendWithByteCap,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   applyPaperclipWorkspaceEnv,
@@ -190,10 +192,46 @@ const defaultModuleDir = path.dirname(fileURLToPath(import.meta.url));
 const PAPERCLIP_MANAGED_CODEX_SKILLS_MANIFEST = ".paperclip-managed-skills.json";
 const BENIGN_NES_CLOSE_STDERR = /method: ['"]nes\/close['"].*-32601/;
 
+/** Read the end of a log in one synchronous step, so no stderr write can change the file in between. */
+function readLogTail(logPath: string, maxBytes: number): Buffer {
+  const fd = fsSync.openSync(logPath, "r");
+  try {
+    const size = fsSync.fstatSync(fd).size;
+    const tail = Buffer.alloc(Math.min(size, maxBytes));
+    const bytesRead = fsSync.readSync(fd, tail, 0, tail.length, size - tail.length);
+    return tail.subarray(0, bytesRead);
+  } finally {
+    fsSync.closeSync(fd);
+  }
+}
+
+/**
+ * Append to a run's child stderr log and keep the file within MAX_CAPTURE_BYTES.
+ * A log that would pass the cap is rewritten with its newest half, because the
+ * end of the log is what explains a failed run.
+ */
+function appendChildStderrLog(logPath: string, chunk: string) {
+  fsSync.mkdirSync(path.dirname(logPath), { recursive: true });
+  const size = fsSync.statSync(logPath, { throwIfNoEntry: false })?.size ?? 0;
+  if (size + Buffer.byteLength(chunk, "utf8") <= MAX_CAPTURE_BYTES) {
+    fsSync.appendFileSync(logPath, chunk);
+    return;
+  }
+  const keepBytes = MAX_CAPTURE_BYTES / 2;
+  const newest = size > 0 ? readLogTail(logPath, keepBytes).toString("utf8") : "";
+  fsSync.writeFileSync(
+    logPath,
+    `[paperclip] Older ACPX child stderr dropped: size cap ${MAX_CAPTURE_BYTES} bytes reached.\n${appendWithByteCap(newest, chunk, keepBytes)}`,
+  );
+}
+
 function routeChildStderr(state: ChildStderrState, chunk: string) {
   if (state.logPath) {
-    fsSync.mkdirSync(path.dirname(state.logPath), { recursive: true });
-    fsSync.appendFileSync(state.logPath, chunk);
+    try {
+      appendChildStderrLog(state.logPath, chunk);
+    } catch {
+      // The log file is a diagnostic copy. Losing a chunk of it must not stop the live output below.
+    }
   }
   const combined = state.pendingLiveLine + chunk;
   const lastNewline = combined.lastIndexOf("\n");
@@ -3677,26 +3715,16 @@ function classifyError(
   };
 }
 
-async function readChildStderrTail(input: {
+function readChildStderrTail(input: {
   logPath: string | null;
   maxBytes?: number;
-}): Promise<string | null> {
+}): string | null {
   if (!input.logPath) return null;
-  const maxBytes = input.maxBytes ?? 4096;
-  let handle: fs.FileHandle | null = null;
   try {
-    const stat = await fs.stat(input.logPath);
-    if (stat.size === 0) return null;
-    handle = await fs.open(input.logPath, "r");
-    const readBytes = Math.min(stat.size, maxBytes);
-    const buffer = Buffer.alloc(readBytes);
-    await handle.read(buffer, 0, readBytes, Math.max(0, stat.size - readBytes));
-    const tail = buffer.toString("utf8").trim();
+    const tail = readLogTail(input.logPath, input.maxBytes ?? 4096).toString("utf8").trim();
     return tail.length > 0 ? tail : null;
   } catch {
     return null;
-  } finally {
-    if (handle) await handle.close().catch(() => {});
   }
 }
 
@@ -3740,7 +3768,7 @@ async function emitAcpxFailure(input: {
   }
   const childStderrTail = suppressChildStderrTail
     ? null
-    : await readChildStderrTail({ logPath: prepared.childStderrLogPath });
+    : readChildStderrTail({ logPath: prepared.childStderrLogPath });
   if (childStderrTail) {
     await ctx.onLog(
       "stderr",

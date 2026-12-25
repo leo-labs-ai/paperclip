@@ -1507,7 +1507,6 @@ export function routineService(
     trigger: typeof routineTriggers.$inferSelect;
     source: "schedule" | "webhook";
     reason: string;
-    nextRunAt?: Date | null;
     details?: Record<string, unknown> | null;
     idempotencyKey?: string | null;
     rejectIdempotencyReplay?: boolean;
@@ -1584,7 +1583,6 @@ export function routineService(
           : input.reason === "no_external_activity"
             ? "skipped_no_activity"
             : "skipped_worktree_execution_cutoff",
-        nextRunAt: input.nextRunAt,
       }, txDb);
       return createdRun;
     });
@@ -1827,7 +1825,6 @@ export function routineService(
     executionWorkspacePreference?: string | null;
     executionWorkspaceSettings?: Record<string, unknown> | null;
     descriptionAppendix?: string | null;
-    nextRunAtOverride?: Date | null;
     actor?: Actor;
   }) {
     const projectId = input.projectId ?? input.routine.projectId ?? null;
@@ -1962,7 +1959,7 @@ export function routineService(
 
 
 
-      if (input.trigger?.kind === "schedule" && input.nextRunAtOverride === undefined) {
+      if (input.trigger?.kind === "schedule" && input.source !== "schedule") {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
       }
       const triggeredAt = new Date();
@@ -2006,11 +2003,12 @@ export function routineService(
         })
         .returning();
 
-      const nextRunAt = input.nextRunAtOverride !== undefined
-        ? input.nextRunAtOverride
-        : input.trigger?.kind === "schedule" && input.trigger.cronExpression && input.trigger.timezone
-          ? nextCronTickInTimeZone(input.trigger.cronExpression, input.trigger.timezone, triggeredAt)
-          : undefined;
+      // The scheduler's claim already stored the next deadline. Writing it again here
+      // would undo a schedule edit made since the claim.
+      const nextRunAt = input.source !== "schedule"
+        && input.trigger?.kind === "schedule" && input.trigger.cronExpression && input.trigger.timezone
+        ? nextCronTickInTimeZone(input.trigger.cronExpression, input.trigger.timezone, triggeredAt)
+        : undefined;
 
       let createdIssue: Awaited<ReturnType<typeof issueSvc.create>> | null = null;
       try {
@@ -3674,7 +3672,6 @@ export function routineService(
             trigger: row.trigger,
             source: "schedule",
             reason: worktreeSuppressed ? "worktree_execution_cutoff" : "paused",
-            nextRunAt: claimedNextRunAt,
           });
           continue;
         }
@@ -3688,7 +3685,6 @@ export function routineService(
             trigger: row.trigger,
             source: "schedule",
             reason: "no_external_activity",
-            nextRunAt: claimedNextRunAt,
             details: {
               activityGate: {
                 verdict: "quiet",
@@ -3705,7 +3701,6 @@ export function routineService(
             routine: row.routine,
             trigger: row.trigger,
             source: "schedule",
-            nextRunAtOverride: claimedNextRunAt,
           });
           triggered += 1;
         }
