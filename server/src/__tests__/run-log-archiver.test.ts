@@ -1001,4 +1001,18 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     expect(await archiver(PASSES.age).runSweep()).toMatchObject({ missing: 0, failed: 1 });
     expect((await readRun()).logStore).toBe("local_file");
   });
+
+  it("keeps every log and says so once when an over-budget company has only young runs", async () => {
+    const { companyId, logRef } = await seed({ finishedAt: hoursAgo(2) });
+    const warn = vi.fn();
+    const storage = fakeStorage();
+    const res = await archiver(PASSES["over budget"], { storage, log: { ...silentLog, warn } }).runSweep();
+
+    expect(res).toMatchObject({ examined: 0, fairnessArchived: 0, missing: 0, failed: 0 });
+    expect(await readLocal(logRef)).toBe("before\n");
+    expect(storage.objects.size).toBe(0);
+    expect(warn.mock.calls).toEqual([
+      [{ companyId, bytes: "before\n".length, budgetBytes: 0 }, expect.stringContaining("over its run-log budget")],
+    ]);
+  });
 });

@@ -308,7 +308,7 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
       let budget = deps.config.itemLimit;
       const failureCapReached = () => result.failed >= MAX_ARCHIVE_FAILURES_PER_SWEEP;
 
-      // ---- Fairness pass: over-budget companies first, ignoring the age gate. ----
+      // ---- Fairness pass: over-budget companies first, ignoring hot retention. ----
       try {
         const companyBytes = await deps.files.computeCompanyHotBytes();
         for (const [companyId, initialBytes] of companyBytes) {
@@ -317,6 +317,12 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
 
           let bytes = initialBytes;
           const rows = await deps.db.selectCompanyArchivableOldestFirst(companyId, budget);
+          if (rows.length === 0) {
+            log.warn(
+              { companyId, bytes, budgetBytes: deps.config.companyBudgetBytes },
+              "run-log archiver: company is over its run-log budget but no log may be archived yet; keeping all files",
+            );
+          }
           for (const row of rows) {
             if (bytes <= deps.config.companyBudgetBytes || budget <= 0 || failureCapReached()) break;
             result.examined += 1;
