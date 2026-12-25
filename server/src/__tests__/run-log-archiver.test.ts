@@ -20,6 +20,8 @@ import {
 } from "../services/run-log-archiver.ts";
 import { loadConfig } from "../config.ts";
 import { getRunLogArchiveStorageProvider, getStorageProvider } from "../storage/index.ts";
+import { createDrizzleDurableObjectMetadataStore, createObjectStore } from "../storage/object-store.ts";
+import type { StorageProvider } from "../storage/types.ts";
 import {
   agents,
   companies,
@@ -1014,5 +1016,51 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     expect(warn.mock.calls).toEqual([
       [{ companyId, bytes: "before\n".length, budgetBytes: 0 }, expect.stringContaining("over its run-log budget")],
     ]);
+  });
+
+  // Known limit: an upload that was refused at the switch stays under the run's one
+  // object key, and the store never overwrites a key. Such a log stays on the local disk.
+  it("keeps the local log when an older upload of a since-grown log holds its key", async () => {
+    const { logRef } = await seed();
+    const objects = new Map<string, { bytes: Buffer; checksumSha256?: string }>();
+    const provider: StorageProvider = {
+      id: "s3",
+      backendId: "memory",
+      shared: true,
+      async putObject({ objectKey, body, checksumSha256 }) {
+        const bytes = body instanceof Readable ? await readStreamToBuffer(body) : body;
+        if (objects.has(objectKey)) throw Object.assign(new Error("Object already exists"), { status: 409 });
+        objects.set(objectKey, { bytes, checksumSha256 });
+        return {};
+      },
+      async headObject({ objectKey }) {
+        const object = objects.get(objectKey);
+        return object
+          ? { exists: true, contentLength: object.bytes.length, checksumSha256: object.checksumSha256 }
+          : { exists: false };
+      },
+      async getObject() { throw new Error("not used"); },
+      async deleteObject({ objectKey }) { objects.delete(objectKey); },
+    };
+    const store = createObjectStoreRunLogArchiverStorage(createObjectStore({
+      provider, metadata: createDrizzleDurableObjectMetadataStore(db), log: silentLog,
+    }));
+    let uploads = 0;
+    const storage: RunLogArchiverStorage = {
+      async put(input) {
+        await store.put(input);
+        if (++uploads > 1) return;
+        await fs.appendFile(path.join(base, logRef), "after the resume\n");
+        await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, RUN_ID));
+      },
+    };
+    const sweep = () => archiver(PASSES["over budget"], { storage }).runSweep();
+
+    expect(await sweep()).toMatchObject({ fairnessArchived: 0, failed: 1 });
+    await db.update(heartbeatRuns).set({ finishedAt: hoursAgo(48) }).where(eq(heartbeatRuns.id, RUN_ID));
+    expect(await sweep()).toMatchObject({ examined: 1, fairnessArchived: 0, failed: 1 });
+    expect(objects.size).toBe(1);
+    expect(await readRun()).toMatchObject({ logStore: "local_file", logRef });
+    expect(await readLocal(logRef)).toBe("before\nafter the resume\n");
   });
 });
