@@ -2903,7 +2903,8 @@ describe("shared ACPX engine runtime behavior", () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
     const logPath = path.join(stateDir, "run-stderr", "run-noisy-1.log");
-    const chunk = `${"noisy provider output ".repeat(3_000)}\n`;
+    const filler = "noisy provider output ".repeat(3_000);
+    const rewrites: Array<{ index: number; log: string }> = [];
     const writeSpy = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
     const logs: Array<{ stream: string; text: string }> = [];
     let largestLogBytes = 0;
@@ -2912,9 +2913,13 @@ describe("shared ACPX engine runtime behavior", () => {
         ...buildRuntime(),
         ensureSession: async () => {
           options.onAgentStderr?.("first line of the run\n");
-          for (let written = 0; written < 3 * MAX_CAPTURE_BYTES; written += chunk.length) {
-            options.onAgentStderr?.(chunk);
-            largestLogBytes = Math.max(largestLogBytes, (await fs.stat(logPath)).size);
+          let previousBytes = 0;
+          for (let index = 0; index * filler.length < 3 * MAX_CAPTURE_BYTES; index += 1) {
+            options.onAgentStderr?.(`<chunk ${index}> ${filler}\n`);
+            const { size } = await fs.stat(logPath);
+            largestLogBytes = Math.max(largestLogBytes, size);
+            if (size < previousBytes) rewrites.push({ index, log: await fs.readFile(logPath, "utf8") });
+            previousBytes = size;
           }
           options.onAgentStderr?.("fatal: provider crashed\n");
           throw new Error("session/new failed");
@@ -2939,6 +2944,12 @@ describe("shared ACPX engine runtime behavior", () => {
     }
 
     expect(largestLogBytes).toBeLessThanOrEqual(MAX_CAPTURE_BYTES);
+    // Each rewrite keeps the chunk that caused it and the output just before it.
+    expect(rewrites.length).toBeGreaterThan(1);
+    for (const { index, log } of rewrites) {
+      expect(log.includes(`<chunk ${index - 1}> `)).toBe(true);
+      expect(log.endsWith(`<chunk ${index}> ${filler}\n`)).toBe(true);
+    }
     const runLog = await fs.readFile(logPath, "utf8");
     expect(runLog.startsWith("[paperclip] Older ACPX child stderr dropped")).toBe(true);
     expect(runLog).not.toContain("first line of the run");
