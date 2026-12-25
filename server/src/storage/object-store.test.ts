@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { describe, expect, it, vi } from "vitest";
+import { STORAGE_FAILURE_CLEANUP_MS } from "./failure-cleanup.js";
 import { createObjectStore, type DurableObjectMetadataStore } from "./object-store.js";
 import { createStorageService } from "./service.js";
 import type { StorageProvider } from "./types.js";
@@ -121,7 +122,11 @@ describe("durable object store", () => {
       sha256: sha256(body),
     })).rejects.toThrow("length mismatch");
     expect(rows).toHaveLength(0);
-    expect(deleteObject).toHaveBeenCalledWith({ objectKey: "company-1/assets/asset-1", version: "v1" });
+    expect(deleteObject).toHaveBeenCalledWith({
+      objectKey: "company-1/assets/asset-1",
+      version: "v1",
+      signal: expect.any(AbortSignal),
+    });
   });
 
   it("rejects a checksum mismatch before publishing metadata", async () => {
@@ -446,6 +451,49 @@ describe("durable object store", () => {
       expect.objectContaining({ objectKey: "company-1/assets/random-1" }),
       expect.stringContaining("could not be removed"),
     );
+  });
+
+  it.each([
+    { step: "check", message: "check unavailable" },
+    { step: "mismatch", message: "length mismatch" },
+    { step: "commit", message: "commit unavailable" },
+  ])("reports the $step failure when the removal never settles", async ({ step, message }) => {
+    vi.useFakeTimers();
+    try {
+      const deleteObject = vi.fn<StorageProvider["deleteObject"]>(() => new Promise(() => {}));
+      const { provider, metadata } = fixture({ deleteObject });
+      const fail = async () => { throw new Error(`${step} unavailable`); };
+      if (step === "check") provider.headObject = fail;
+      if (step === "mismatch") provider.headObject = async () => ({ exists: true, contentLength: 999, version: "v1" });
+      if (step === "commit") metadata.commit = fail;
+      const warn = vi.fn();
+      const body = Buffer.from("shared bytes");
+      let outcome: unknown = "pending";
+      void createObjectStore({ provider, metadata, log: { warn } }).put({
+        companyId: null,
+        kind: "database_backup",
+        objectKey: "system/database-backups/random-1.sql.gz",
+        contentType: "application/gzip",
+        body,
+        contentLength: body.length,
+        sha256: sha256(body),
+      }).catch((err: unknown) => { outcome = err; });
+
+      await vi.advanceTimersByTimeAsync(STORAGE_FAILURE_CLEANUP_MS - 1);
+      expect(deleteObject).toHaveBeenCalledOnce();
+      expect(outcome).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(outcome).toMatchObject({ message: expect.stringContaining(message) });
+      expect(deleteObject.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ err: expect.objectContaining({ message: expect.stringContaining("timed out") }) }),
+        expect.stringContaining("could not be removed"),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not remove an object that another writer adopted during the upload check", async () => {

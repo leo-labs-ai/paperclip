@@ -8,6 +8,7 @@ import {
   type DurableObjectStatus,
 } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
+import { cleanupStorageFailure, STORAGE_FAILURE_CLEANUP_MS } from "./failure-cleanup.js";
 import type { StorageProvider } from "./types.js";
 
 export type { DurableObjectKind, DurableObjectStatus };
@@ -120,9 +121,20 @@ export function createObjectStore(deps: {
       message,
     );
   const removeUpload = async (input: ObjectStorePutInput, version: string | undefined) => {
-    await deps.provider.deleteObject({ objectKey: input.objectKey, version }).catch((err: unknown) =>
-      warnUncommitted(err, input,
-        "durable object uploaded but not committed, and could not be removed; it may stay in storage without a metadata row"));
+    let removed = false;
+    let failure: unknown = new Error(`Storage delete timed out after ${STORAGE_FAILURE_CLEANUP_MS} ms`);
+    await cleanupStorageFailure(async (signal) => {
+      try {
+        await deps.provider.deleteObject({ objectKey: input.objectKey, version, signal });
+        removed = true;
+      } catch (err) {
+        if (!signal.aborted) failure = err;
+      }
+    });
+    if (!removed) {
+      warnUncommitted(failure, input,
+        "durable object uploaded but not committed, and could not be removed; it may stay in storage without a metadata row");
+    }
   };
   const settleUncommitted = async (err: unknown, input: ObjectStorePutInput, version: string | undefined) => {
     if (input.keepUnverifiedUpload) {
