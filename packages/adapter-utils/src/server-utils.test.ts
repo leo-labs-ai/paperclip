@@ -75,7 +75,7 @@ it.each([undefined, "", "kimi-for-coding"])("keeps Kimi draft model selection ex
 
 it("keeps Claude draft defaults and explicit model selection", () => {
   expect(normalizePaperclipRunnerAdapterConfig("paperclip_runner", { provider: "acpx", acpxAgent: "claude" }))
-    .toMatchObject({ model: "claude-opus-5-5" });
+    .toMatchObject({ model: "claude-opus-5-6" });
   expect(normalizePaperclipRunnerAdapterConfig("paperclip_runner", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5" }))
     .toMatchObject({ model: "claude-sonnet-5" });
 });

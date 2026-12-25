@@ -419,9 +419,9 @@ describe("claude execute", () => {
   });
 
   it.each([
-    [undefined, "claude-opus-5-5"],
-    ["", "claude-opus-5-5"],
-    ["  ", "claude-opus-5-5"],
+    [undefined, "claude-opus-5-6"],
+    ["", "claude-opus-5-6"],
+    ["  ", "claude-opus-5-6"],
     ["claude-sonnet-4-5", "claude-sonnet-4-5"],
   ])("passes the resolved model to the CLI for %j", async (model, expected) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-default-"));
