@@ -1,18 +1,16 @@
 import { createReadStream, promises as fs } from "node:fs";
 import type { Readable } from "node:stream";
 import path from "node:path";
-import { and, asc, eq, exists, inArray, isNotNull, isNull, ne, not, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { createDb, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import type { Config } from "../config.js";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { legacyWorkspaceRecoveryNotMigrated } from "./legacy-workspace-recovery-migration.js";
 import {
   prepareRunLogArchiveSource,
   resolveRunLogBasePath,
   type RunLogArchiveSource,
 } from "./run-log-store.js";
-import { FINISHED_COORDINATOR_PHASES } from "./system-recovery-state.js";
 import {
   createDrizzleDurableObjectMetadataStore,
   createObjectStore,
@@ -40,6 +38,8 @@ import { getRunLogArchiveStorageProvider } from "../storage/index.js";
 const TERMINAL_STATUSES = ["succeeded", "failed", "timed_out", "cancelled"] as const;
 /** A finished run may still write to its log for a while, for example a late diagnostic line. */
 const MIN_HOURS_SINCE_FINISH = 24;
+/** Coordinator phases of a native run whose result is settled. */
+const SETTLED_COORDINATOR_PHASES = ["committed", "applied"] as const;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const GZIP_CONTENT_TYPE = "application/gzip";
 
@@ -403,21 +403,13 @@ type Db = ReturnType<typeof createDb>;
  * at least a day ago and can never resume. It lists what is known to be safe, so
  * a run whose state is unknown keeps its log.
  *
- * A native run resumes under its own id for as long as its coordinator is open.
- * It is over once the coordinator finished, except that `terminal_failure` with a
- * saved result can be set running again by a workspace export retry. Recovery
- * also never picks up a run marked by the legacy workspace migration.
+ * A native run is over once its coordinator committed or applied the result.
+ * `terminal_failure` is not enough: restart recovery also gives up like that when
+ * it could not confirm that the executor stopped, and a workspace export retry can
+ * set such a run running again. The legacy workspace migration marker does not
+ * certify a stop either.
  */
 function runLogMayBeArchived(db: Db) {
-  const finished = and(
-    inArray(nativeRunFinalizations.phase, [...FINISHED_COORDINATOR_PHASES]),
-    or(ne(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.resultId)),
-  );
-  const leftBehindByMigration = and(
-    inArray(nativeRunFinalizations.phase, ["observed", "retryable_failure"]),
-    isNull(nativeRunFinalizations.resultId),
-    not(legacyWorkspaceRecoveryNotMigrated()),
-  );
   return and(
     eq(heartbeatRuns.logStore, "local_file"),
     isNotNull(heartbeatRuns.logRef),
@@ -432,7 +424,10 @@ function runLogMayBeArchived(db: Db) {
           db
             .select({ runId: nativeRunFinalizations.runId })
             .from(nativeRunFinalizations)
-            .where(and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), or(finished, leftBehindByMigration))),
+            .where(and(
+              eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+              inArray(nativeRunFinalizations.phase, [...SETTLED_COORDINATOR_PHASES]),
+            )),
         ),
       ),
     ),

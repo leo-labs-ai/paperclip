@@ -903,9 +903,11 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     { run: "legacy", seed: {}, archived: true },
     { run: "native, committed", seed: { phase: "committed", savedResult: true }, archived: true },
     { run: "native, applied", seed: { phase: "applied", savedResult: true }, archived: true },
-    { run: "native, given up without a result", seed: { phase: "terminal_failure" }, archived: true },
-    { run: "native, migrated while it waited for a retry", seed: { phase: "retryable_failure", migrated: true }, archived: true },
-    { run: "native, migrated while restart recovery could take it", seed: { phase: "observed", migrated: true }, archived: true },
+    // Restart recovery gives up like this without proof that the executor stopped.
+    { run: "native, given up without a result", seed: { phase: "terminal_failure" }, archived: false },
+    // The migration marker does not certify that the executor stopped either.
+    { run: "native, migrated while it waited for a retry", seed: { phase: "retryable_failure", migrated: true }, archived: false },
+    { run: "native, migrated while restart recovery could take it", seed: { phase: "observed", migrated: true }, archived: false },
     { run: "native, waiting for a retry", seed: { phase: "retryable_failure" }, archived: false },
     { run: "native, open to restart recovery", seed: { phase: "observed" }, archived: false },
     // The workspace export retry sets such a run to running again.
@@ -945,10 +947,10 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     },
   );
 
-  it("keeps the local log of a run that became open to a retry during the upload", async () => {
-    const { logRef } = await seed({ phase: "terminal_failure" });
+  it.each(["retryable_failure", "terminal_failure"])("keeps the local log of a run whose coordinator became %s during the upload", async (phase) => {
+    const { logRef } = await seed({ phase: "committed" });
     const storage = interruptedStorage(() =>
-      db.update(nativeRunFinalizations).set({ phase: "retryable_failure" }).where(eq(nativeRunFinalizations.runId, RUN_ID)));
+      db.update(nativeRunFinalizations).set({ phase }).where(eq(nativeRunFinalizations.runId, RUN_ID)));
     await archiver(PASSES.age, { storage }).runSweep();
     expect(storage.objects.size).toBe(1);
     expect((await readRun()).logStore).toBe("local_file");
