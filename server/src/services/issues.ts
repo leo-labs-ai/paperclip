@@ -13368,23 +13368,21 @@ export function issueService(db: Db) {
         ) {
           throw conflict("Only assignee can release issue");
         }
-        if (
-          actorAgentId &&
-          existing.status === "in_progress" &&
-          existing.assigneeAgentId === actorAgentId &&
-          existing.checkoutRunId &&
-          !sameRunLock(existing.checkoutRunId, actorRunId ?? null)
-        ) {
-          const stale = await isTerminalOrMissingHeartbeatRun(
-            existing.checkoutRunId,
-            tx,
-          );
+        // Release clears both locks in every status, so an agent run may only
+        // clear its own locks or those of runs that ended. The board may override.
+        const lockRunIds = actorAgentId
+          ? new Set([existing.checkoutRunId, existing.executionRunId])
+          : [];
+        for (const lockRunId of lockRunIds) {
+          if (!lockRunId || sameRunLock(lockRunId, actorRunId ?? null)) continue;
+          const stale = await isTerminalOrMissingHeartbeatRun(lockRunId, tx);
           if (!stale || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
-            { companyId: existing.companyId, runId: existing.checkoutRunId, issueId: id })) {
-            throw conflict("Only checkout run can release issue", {
+            { companyId: existing.companyId, runId: lockRunId, issueId: id })) {
+            throw conflict("Another run holds the lock on this issue", {
               issueId: existing.id,
               assigneeAgentId: existing.assigneeAgentId,
               checkoutRunId: existing.checkoutRunId,
+              executionRunId: existing.executionRunId,
               actorRunId: actorRunId ?? null,
             });
           }
