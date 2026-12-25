@@ -12,7 +12,9 @@ type RateCard = {
 const RATE_CARDS: Record<string, RateCard> = {
   "claude-sonnet-5": { rates: ["2", "0.2", "4", "10"], version: "anthropic-standard-2026-10-07" },
   "claude-sonnet-5-5": { rates: ["2", "0.1", "4", "10"], version: "anthropic-standard-2026-10-07" },
+  "claude-sonnet-5-6": { rates: ["2", "0.1", "4", "10"], version: "anthropic-standard-2026-12-25" },
   "claude-opus-5-5": { rates: ["4", "0.2", "8", "20"], version: "anthropic-standard-2026-10-12" },
+  "claude-opus-5-6": { rates: ["4", "0.2", "8", "20"], version: "anthropic-standard-2026-12-25" },
   "claude-haiku-5-5": {
     rates: ["0.1", "0.01", "0.2", "0.5"],
     version: "anthropic-standard-2026-10-07",
