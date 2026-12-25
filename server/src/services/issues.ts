@@ -8090,6 +8090,7 @@ export function issueService(db: Db) {
     actorAgentId: string;
     actorRunId: string;
     expectedCheckoutRunId: string;
+    keepLiveExecutionLock?: boolean;
   }) {
     return db.transaction(async (tx) => {
       const lockedIssue = await tx
@@ -8147,7 +8148,9 @@ export function issueService(db: Db) {
         const executionRun = await tx.select().from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("update")
           .then(rows => rows[0] ?? null);
-        if (isExplicitContinuationRetryClaim(lockedIssue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
+        const keepsLiveLock = input.keepLiveExecutionLock && executionRun &&
+          executionRun.id !== input.actorRunId && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status);
+        if (keepsLiveLock || isExplicitContinuationRetryClaim(lockedIssue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
           { companyId: lockedIssue.companyId, runId: lockedIssue.executionRunId, issueId: input.issueId })) {
           return { adopted: null, latest: lockedIssue };
         }
@@ -13196,6 +13199,8 @@ export function issueService(db: Db) {
       id: string,
       actorAgentId: string,
       actorRunId: string | null,
+      /** Refuse to take over a stale checkout while another live run holds the execution lock. */
+      options: { keepLiveExecutionLock?: boolean } = {},
     ) => {
       await clearExecutionRunIfTerminal(id);
       await clearCheckoutRunIfTerminal(id);
@@ -13287,6 +13292,7 @@ export function issueService(db: Db) {
             actorAgentId,
             actorRunId,
             expectedCheckoutRunId: previousCheckoutRunId,
+            keepLiveExecutionLock: options.keepLiveExecutionLock,
           });
 
           if (staleAdoption.adopted) {
@@ -13368,23 +13374,21 @@ export function issueService(db: Db) {
         ) {
           throw conflict("Only assignee can release issue");
         }
-        if (
-          actorAgentId &&
-          existing.status === "in_progress" &&
-          existing.assigneeAgentId === actorAgentId &&
-          existing.checkoutRunId &&
-          !sameRunLock(existing.checkoutRunId, actorRunId ?? null)
-        ) {
-          const stale = await isTerminalOrMissingHeartbeatRun(
-            existing.checkoutRunId,
-            tx,
-          );
+        // Release clears both locks in every status, so an agent run may only
+        // clear its own locks or those of runs that ended. The board may override.
+        const lockRunIds = actorAgentId
+          ? new Set([existing.checkoutRunId, existing.executionRunId])
+          : [];
+        for (const lockRunId of lockRunIds) {
+          if (!lockRunId || sameRunLock(lockRunId, actorRunId ?? null)) continue;
+          const stale = await isTerminalOrMissingHeartbeatRun(lockRunId, tx);
           if (!stale || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
-            { companyId: existing.companyId, runId: existing.checkoutRunId, issueId: id })) {
-            throw conflict("Only checkout run can release issue", {
+            { companyId: existing.companyId, runId: lockRunId, issueId: id })) {
+            throw conflict("Another run holds the lock on this issue", {
               issueId: existing.id,
               assigneeAgentId: existing.assigneeAgentId,
               checkoutRunId: existing.checkoutRunId,
+              executionRunId: existing.executionRunId,
               actorRunId: actorRunId ?? null,
             });
           }
