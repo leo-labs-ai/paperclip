@@ -6,6 +6,7 @@ import { buffer as readStreamToBuffer } from "node:stream/consumers";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
+import { eq } from "drizzle-orm";
 import {
   createDrizzleRunLogArchiverDb,
   createNodeRunLogArchiverFs,
@@ -19,7 +20,16 @@ import {
 } from "../services/run-log-archiver.ts";
 import { loadConfig } from "../config.ts";
 import { getRunLogArchiveStorageProvider, getStorageProvider } from "../storage/index.ts";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import {
+  agents,
+  companies,
+  completionContracts,
+  createDb,
+  heartbeatRuns,
+  issues,
+  nativeRunFinalizations,
+  nativeRunResults,
+} from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -745,5 +755,217 @@ describeEmbeddedPostgres("createDrizzleRunLogArchiverDb.selectAgeArchivable (rea
     const archiverDb = createDrizzleRunLogArchiverDb(db);
     const rows = await archiverDb.selectAgeArchivable(daysAgo(30), 10);
     expect(rows).toEqual([]);
+  });
+});
+
+// "May this log be archived" is a database condition, so these tests run whole
+// sweeps against a real Postgres. Ages use the real clock: the rule asks the database's.
+describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+
+  beforeEach(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-run-log-archiver-rule-");
+    db = createDb(database.connectionString);
+  });
+
+  afterEach(async () => {
+    await database.cleanup();
+  });
+
+  const RUN_ID = "77777777-7777-7777-7777-777777777777";
+  const hoursAgo = (n: number) => new Date(Date.now() - n * 60 * 60 * 1000);
+  const PASSES = {
+    age: cfg(),
+    "over budget": cfg({ companyBudgetBytes: 0, hotRetentionDays: 3650 }),
+  };
+
+  interface Seed {
+    status?: string;
+    finishedAt?: Date | null;
+    /** Set for a native run: its coordinator's phase, or null for no coordinator row. */
+    phase?: string | null;
+    savedResult?: boolean;
+    migrated?: boolean;
+    runtimeMode?: string;
+  }
+
+  /** One run that finished 40 days ago, unless told otherwise, with a raw log on disk. */
+  async function seed(over: Seed = {}) {
+    const [company] = await db.insert(companies).values({ name: "co-1" }).returning({ id: companies.id });
+    const companyId = company!.id;
+    const [agent] = await db.insert(agents).values({ companyId, name: "agent-1" }).returning({ id: agents.id });
+    const agentId = agent!.id;
+    const [task] = await db.insert(issues).values({ companyId, title: "task" }).returning({ id: issues.id });
+    const issueId = task!.id;
+    const logRef = `${companyId}/${agentId}/${RUN_ID}.ndjson`;
+    await fs.mkdir(path.join(base, companyId, agentId), { recursive: true });
+    await fs.writeFile(path.join(base, logRef), "before\n");
+
+    const native = over.phase !== undefined;
+    const contractId = "88888888-8888-8888-8888-888888888888";
+    await db.insert(completionContracts).values({
+      id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {}, canonicalSha256: contractId,
+      createdByActorType: "system", createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: RUN_ID, companyId, agentId, status: over.status ?? "failed",
+      finishedAt: over.finishedAt === undefined ? hoursAgo(40 * 24) : over.finishedAt,
+      updatedAt: hoursAgo(40 * 24), logStore: "local_file", logRef,
+      ...(over.runtimeMode ? { runtimeMode: over.runtimeMode } : {}),
+      ...(native
+        ? { runtimeMode: "native", nativeIssueId: issueId, completionContractId: contractId, completionContractSha256: contractId }
+        : {}),
+      ...(over.migrated ? { runnerProfileJson: { legacyWorkspaceRecoveryMigration: { schema: "test" } } } : {}),
+    });
+    let resultId: string | null = null;
+    if (over.savedResult) {
+      const [result] = await db.insert(nativeRunResults).values({
+        companyId, issueId, runId: RUN_ID, completionContractId: contractId, serverFingerprint: "test",
+        schemaStatus: "accepted", resultJson: {}, canonicalSha256: "test",
+      }).returning({ id: nativeRunResults.id });
+      resultId = result!.id;
+    }
+    if (over.phase) {
+      await db.insert(nativeRunFinalizations).values({ runId: RUN_ID, companyId, issueId, phase: over.phase, resultId });
+    }
+    return { companyId, logRef };
+  }
+
+  function archiver(config: RunLogArchiverConfig, over: {
+    storage?: RunLogArchiverStorage;
+    log?: typeof silentLog;
+    files?: Partial<ReturnType<typeof createNodeRunLogArchiverFs>>;
+  } = {}) {
+    return createRunLogArchiver({
+      db: createDrizzleRunLogArchiverDb(db), storage: over.storage ?? fakeStorage(),
+      files: { ...createNodeRunLogArchiverFs(base), ...over.files },
+      config, now: () => new Date(), log: over.log ?? silentLog,
+    });
+  }
+
+  /** Storage that runs `during` once the first upload is stored, before the archiver goes on. */
+  function interruptedStorage(during: () => Promise<unknown>): FakeStorage {
+    const storage = fakeStorage();
+    const put = storage.put;
+    let first = true;
+    storage.put = async (input) => {
+      await put(input);
+      if (first) await during();
+      first = false;
+    };
+    return storage;
+  }
+
+  const readRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, RUN_ID)))[0]!;
+  /** The log's text, from whichever of its two local files is there; null when neither is. */
+  const readLocal = async (logRef: string) =>
+    (await exists(logRef))
+      ? fs.readFile(path.join(base, logRef), "utf8")
+      : (await exists(`${logRef}.gz`)) ? gunzipSync(await fs.readFile(path.join(base, `${logRef}.gz`))).toString("utf8") : null;
+
+  it("keeps a diagnostic line that is written just after the run finished", async () => {
+    const { logRef } = await seed({ finishedAt: hoursAgo(0) });
+    const storage = fakeStorage();
+    await archiver(PASSES["over budget"], { storage }).runSweep();
+    expect(await readLocal(logRef)).toBe("before\n");
+    await fs.appendFile(path.join(base, logRef), "late diagnostic\n");
+
+    expect(await readLocal(logRef)).toBe("before\nlate diagnostic\n");
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(storage.objects.size).toBe(0);
+  });
+
+  it.each([
+    { pass: "age", hours: 23, archived: false },
+    { pass: "age", hours: 25, archived: true },
+    { pass: "over budget", hours: 23, archived: false },
+    { pass: "over budget", hours: 25, archived: true },
+  ] as const)("$pass pass: a run that finished $hours hours ago is archived: $archived", async ({ pass, hours, archived }) => {
+    const { logRef } = await seed({ finishedAt: hoursAgo(hours) });
+    await archiver({ ...PASSES[pass], ...(pass === "age" ? { hotRetentionDays: 0 } : {}) }).runSweep();
+    expect((await readRun()).logStore).toBe(archived ? "s3" : "local_file");
+    expect(await readLocal(logRef)).toBe(archived ? null : "before\n");
+  });
+
+  it.each(["age", "over budget"] as const)("%s pass: keeps the log of a run without a finish time", async (pass) => {
+    const { logRef } = await seed({ finishedAt: null });
+    await archiver(PASSES[pass]).runSweep();
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(await readLocal(logRef)).toBe("before\n");
+  });
+
+  it.each([
+    { run: "legacy", seed: {}, archived: true },
+    { run: "native, committed", seed: { phase: "committed", savedResult: true }, archived: true },
+    { run: "native, applied", seed: { phase: "applied", savedResult: true }, archived: true },
+    { run: "native, given up without a result", seed: { phase: "terminal_failure" }, archived: true },
+    { run: "native, migrated while it waited for a retry", seed: { phase: "retryable_failure", migrated: true }, archived: true },
+    { run: "native, migrated while restart recovery could take it", seed: { phase: "observed", migrated: true }, archived: true },
+    { run: "native, waiting for a retry", seed: { phase: "retryable_failure" }, archived: false },
+    { run: "native, open to restart recovery", seed: { phase: "observed" }, archived: false },
+    // The workspace export retry sets such a run to running again.
+    { run: "native, given up with a saved result", seed: { phase: "terminal_failure", savedResult: true }, archived: false },
+    { run: "native, migrated, given up with a saved result", seed: { phase: "terminal_failure", savedResult: true, migrated: true }, archived: false },
+    { run: "native, still finalizing", seed: { phase: "workspace_finalizing", savedResult: true }, archived: false },
+    { run: "native, in a phase this code does not know", seed: { phase: "something_new", migrated: true }, archived: false },
+    { run: "native, without a coordinator", seed: { phase: null }, archived: false },
+    { run: "in a runtime mode this code does not know", seed: { runtimeMode: "something_new" }, archived: false },
+  ] as { run: string; seed: Seed; archived: boolean }[])("old run ($run) is archived: $archived, in both passes", async ({ seed: over, archived }) => {
+    const { logRef } = await seed(over);
+    for (const pass of Object.values(PASSES)) {
+      await archiver(pass).runSweep();
+      expect((await readRun()).logStore).toBe(archived ? "s3" : "local_file");
+      expect(await readLocal(logRef)).toBe(archived ? null : "before\n");
+      // Give the second pass the same start as the first.
+      await db.update(heartbeatRuns).set({ logStore: "local_file", logRef }).where(eq(heartbeatRuns.id, RUN_ID));
+      await fs.mkdir(path.dirname(path.join(base, logRef)), { recursive: true });
+      await fs.writeFile(path.join(base, logRef), "before\n");
+    }
+  });
+
+  it.each([
+    { change: "resumed", set: () => ({ status: "running", finishedAt: null }) },
+    { change: "resumed and finished again", set: () => ({ status: "succeeded", finishedAt: new Date() }) },
+  ].flatMap((c) => (["age", "over budget"] as const).map((pass) => ({ ...c, pass }))))(
+    "$pass pass: keeps the local log of a run that was $change during the upload",
+    async ({ set, pass }) => {
+      const { logRef } = await seed();
+      const storage = interruptedStorage(() => db.update(heartbeatRuns).set(set()).where(eq(heartbeatRuns.id, RUN_ID)));
+      const res = await archiver(PASSES[pass], { storage }).runSweep();
+
+      expect(storage.objects.size).toBe(1);
+      expect(res).toMatchObject({ ageArchived: 0, fairnessArchived: 0, failed: 1 });
+      expect(await readRun()).toMatchObject({ logStore: "local_file", logRef });
+      expect(await readLocal(logRef)).toBe("before\n");
+    },
+  );
+
+  it("keeps the local log of a run that became open to a retry during the upload", async () => {
+    const { logRef } = await seed({ phase: "terminal_failure" });
+    const storage = interruptedStorage(() =>
+      db.update(nativeRunFinalizations).set({ phase: "retryable_failure" }).where(eq(nativeRunFinalizations.runId, RUN_ID)));
+    await archiver(PASSES.age, { storage }).runSweep();
+    expect(storage.objects.size).toBe(1);
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(await readLocal(logRef)).toBe("before\n");
+  });
+
+  it("does not mark a log missing when its run was resumed since it was selected", async () => {
+    const { logRef } = await seed();
+    await fs.unlink(path.join(base, logRef));
+    const files = createNodeRunLogArchiverFs(base);
+    const res = await archiver(PASSES.age, {
+      files: {
+        async prepareArchiveSource(ref) {
+          await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, RUN_ID));
+          return files.prepareArchiveSource(ref);
+        },
+      },
+    }).runSweep();
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(res).toMatchObject({ missing: 0, failed: 1 });
   });
 });
