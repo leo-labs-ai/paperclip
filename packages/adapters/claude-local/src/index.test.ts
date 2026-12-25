@@ -15,6 +15,15 @@ describe("Claude model defaults", () => {
   });
 
   it.each([
+    "claude-opus-5-6",
+    "claude-opus-5-6[1m]",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-6[1m]",
+  ])("requires CLI 2.1.354 for %s", (model) => {
+    expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.354");
+  });
+
+  it.each([
     "claude-sonnet-5-5",
     "claude-sonnet-5-5[1m]",
     "us.anthropic.claude-sonnet-5-5",
@@ -61,16 +70,16 @@ describe("Claude model defaults", () => {
 
   it("maps an Agent SDK 0.3.N release to the Claude Code 2.1.N it bundles", () => {
     expect(claudeCodeVersionForAgentSdk("0.3.286")).toBe("2.1.286");
-    expect(claudeCodeVersionForAgentSdk("0.3.328")).toBe("2.1.328");
+    expect(claudeCodeVersionForAgentSdk("0.3.358")).toBe("2.1.358");
     expect(claudeCodeVersionForAgentSdk(" 0.3.321 ")).toBe("2.1.321");
     for (const version of ["0.4.1", "0.3.286-beta.1", "", null, undefined]) {
       expect(claudeCodeVersionForAgentSdk(version)).toBeNull();
     }
   });
 
-  it.each([undefined, null, "", "  "])("uses Opus 5.5 for an unset model (%j)", (model) => {
-    expect(DEFAULT_CLAUDE_LOCAL_MODEL).toBe("claude-opus-5-5");
-    expect(resolveClaudeModel(model)).toBe("claude-opus-5-5");
+  it.each([undefined, null, "", "  "])("uses Opus 5.6 for an unset model (%j)", (model) => {
+    expect(DEFAULT_CLAUDE_LOCAL_MODEL).toBe("claude-opus-5-6");
+    expect(resolveClaudeModel(model)).toBe("claude-opus-5-6");
   });
 
   it("keeps explicit model IDs ahead of environment overrides", () => {

@@ -184,6 +184,8 @@ describe("claude CLI model compatibility check", () => {
 
   it.each([
     ["claude-haiku-5-5", "2.1.293", "2.1.292"],
+    ["claude-opus-5-6", "2.1.354", "2.1.353"],
+    ["claude-sonnet-5-6", "2.1.354", "2.1.353"],
     ["claude-opus-5-5", "2.1.280", "2.1.279"],
     ["claude-sonnet-5-5", "2.1.284", "2.1.283"],
   ])("fails before the hello probe for %s below CLI %s", async (model, minimumVersion, detectedVersion) => {

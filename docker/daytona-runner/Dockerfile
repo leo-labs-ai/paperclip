@@ -170,7 +170,7 @@ RUN /bin/sh -lc 'set -eu; \
       command -v "$command_name" >/dev/null || { echo "FATAL: $command_name not on PATH for daytona user" >&2; exit 1; }; \
     done; \
     test "$(codex --version)" = "codex-cli 0.170.0"; \
-    test "$(claude --version)" = "2.1.328 (Claude Code)"; \
+    test "$(claude --version)" = "2.1.358 (Claude Code)"; \
     test "$(opencode --version)" = "1.18.34"; \
     test "$(acpx --version)" = "0.22.0"; \
     test "$(claude-agent-acp --version)" = "0.73.0"; \

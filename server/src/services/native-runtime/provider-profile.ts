@@ -36,7 +36,7 @@ export const CLAUDE_MANAGED_BETA_VERSION = "managed-agents-2026-04-01" as const;
 
 export const DEFAULT_ACPX_RUNNER_MODELS = {
   grok: "grok-4.7",
-  claude: "claude-opus-5-5",
+  claude: "claude-opus-5-6",
   // These profiles require explicit configuration. Admission belongs to the runner.
   codex: null,
   cursor: null,

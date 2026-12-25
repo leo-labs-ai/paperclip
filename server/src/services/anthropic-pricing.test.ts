@@ -14,6 +14,8 @@ describe("complete Anthropic receipt pricing", () => {
   });
   it.each([
     ["claude-sonnet-5-5", "0.135145800", "anthropic-standard-2026-10-07"],
+    ["claude-sonnet-5-6", "0.135145800", "anthropic-standard-2026-12-25"],
+    ["claude-opus-5-6", "0.270291600", "anthropic-standard-2026-12-25"],
     ["claude-fable-5-2", "0.498939600", "anthropic-standard-2026-11-09"],
     ["claude-mythos-5-2", "0.498939600", "anthropic-standard-2026-11-09"],
   ])("prices %s from its published rate card", (model, costUsdExact, version) => {

@@ -207,7 +207,7 @@ Use the [portability recipe](./companies.md) for package preparation and boundar
 For Claude Code on qualified macOS or GNU/Linux x64/ARM64, submit without a
 runner override and inspect
 saved configuration: `paperclip_runner`, `provider: acpx`, `acpxAgent: claude`,
-and ordinary model `claude-opus-5-5`. Keep explicit model/account choices and saved runners on edits.
+and ordinary model `claude-opus-5-6`. Keep explicit model/account choices and saved runners on edits.
 Verify useful output and a follow-up after a controller restart; setup success
 alone does not establish session continuity. Unsupported architectures/libc and unknown environment qualification retain
 Legacy. Darwin SSH also defaults to Legacy until automatic matching assets are

@@ -88,9 +88,9 @@ describe("host ACPX qualification admission", () => {
     expect(resolvePaperclipRunnerNativeProviderInput({ backend: "acpx_runtime", adapterConfig }))
       .toMatchObject({ acpxAgent, model: "explicit-new-model" });
   });
-  it("admits Fable 5.2 because the bundled Agent SDK ships Claude Code 2.1.328", () => {
-    expect(QUALIFIED_ACPX_PROFILES.claude.agentRuntimeVersion).toBe("0.3.328");
-    for (const model of ["claude-fable-5-2", "claude-fable-5-2[1m]", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"]) {
+  it("admits Fable 5.2 and Claude 5.6 because the bundled Agent SDK ships Claude Code 2.1.358", () => {
+    expect(QUALIFIED_ACPX_PROFILES.claude.agentRuntimeVersion).toBe("0.3.358");
+    for (const model of ["claude-fable-5-2", "claude-fable-5-2[1m]", "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"]) {
       expect(resolvePaperclipRunnerProviderProfile({ provider: "acpx", acpxAgent: "claude", model }))
         .toMatchObject({ acpxAgent: "claude", model });
     }
@@ -141,7 +141,7 @@ describe("host ACPX qualification admission", () => {
     }
   });
   it("preserves product defaults separately from qualification examples", () => {
-    for (const [acpxAgent, model] of [["claude", "claude-opus-5-5"], ["grok", "grok-4.7"]]) {
+    for (const [acpxAgent, model] of [["claude", "claude-opus-5-6"], ["grok", "grok-4.7"]]) {
       expect(resolvePaperclipRunnerProviderProfile({ provider: "acpx", acpxAgent }))
         .toMatchObject({ acpxAgent, model });
     }
