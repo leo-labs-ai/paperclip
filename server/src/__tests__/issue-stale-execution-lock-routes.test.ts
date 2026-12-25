@@ -307,13 +307,13 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
 
   async function seedRunLockedIssue(input: {
     status: "todo" | "in_progress" | "in_review" | "done";
-    checkoutLock: "own" | "other" | null;
+    checkoutLock: "own" | "other" | "failed" | null;
     executionLock: "own" | "other";
     otherRunStatus?: "queued" | "running" | "failed";
     assigned?: boolean;
   }) {
     const seeded = await seedCompanyAgentAndRuns();
-    const { companyId, agentId, currentRunId } = seeded;
+    const { companyId, agentId, failedRunId, currentRunId } = seeded;
     const otherRunId = randomUUID();
     const issueId = randomUUID();
     const otherRunStatus = input.otherRunStatus ?? "running";
@@ -325,7 +325,7 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       invocationSource: "assignment",
       ...(otherRunStatus === "failed" ? { finishedAt: new Date() } : {}),
     });
-    const lockRunIds = { own: currentRunId, other: otherRunId };
+    const lockRunIds = { own: currentRunId, other: otherRunId, failed: failedRunId };
     await db.insert(issues).values({
       id: issueId,
       companyId,
@@ -364,6 +364,38 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
     expect([before.checkoutRunId, before.executionRunId]).toContain(otherRunId);
     expect(await readIssue()).toEqual(before);
     expect(await readReleases()).toHaveLength(0);
+  });
+
+  it.each(["queued", "running"] as const)("does not let release adopt a %s run's execution lock from a failed checkout", async (otherRunStatus) => {
+    const { companyId, agentId, failedRunId, currentRunId, otherRunId, issueId, readIssue, readReleases } =
+      await seedRunLockedIssue({ status: "in_progress", checkoutLock: "failed", executionLock: "other", otherRunStatus });
+    const before = await readIssue();
+    expect(before).toMatchObject({ checkoutRunId: failedRunId, executionRunId: otherRunId });
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .post(`/api/issues/${issueId}/release`)
+      .send();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toMatchObject({ issueId, actorRunId: currentRunId, executionRunId: otherRunId });
+    expect(await readIssue()).toEqual(before);
+    expect(await readReleases()).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.checkout_lock_adopted"))).toHaveLength(0);
+  });
+
+  it("still lets a PATCH adopt a failed checkout while a queued run holds the execution lock", async () => {
+    const { companyId, agentId, currentRunId, issueId, readIssue } =
+      await seedRunLockedIssue({ status: "in_progress", checkoutLock: "failed", executionLock: "other", otherRunStatus: "queued" });
+    await db.update(heartbeatRuns)
+      .set({ contextSnapshot: { issueId } })
+      .where(eq(heartbeatRuns.id, currentRunId));
+
+    const res = await request(createApp(agentActor(companyId, agentId, currentRunId)))
+      .patch(`/api/issues/${issueId}`)
+      .send({ title: "Adopted by PATCH" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await readIssue()).toMatchObject({ checkoutRunId: currentRunId, executionRunId: currentRunId });
   });
 
   it("does not let a run release an unassigned issue another run holds", async () => {
