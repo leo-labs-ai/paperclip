@@ -1,7 +1,7 @@
 import { createReadStream, promises as fs } from "node:fs";
 import type { Readable } from "node:stream";
 import path from "node:path";
-import { and, asc, eq, exists, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { createDb, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import type { Config } from "../config.js";
@@ -496,6 +496,14 @@ function runLogMayBeArchived(db: Db) {
   );
 }
 
+/**
+ * Not one of `runIds`, bound as one array parameter however long the list is: a
+ * parameter per id would reach the driver's limit when many runs have no room.
+ */
+function runIsNotIn(runIds: string[]) {
+  return sql`${heartbeatRuns.id} <> all(${`{${runIds.join(",")}}`}::uuid[])`;
+}
+
 /** Drizzle-backed DB port. */
 export function createDrizzleRunLogArchiverDb(db: Db): RunLogArchiverDb {
   const mayBeArchived = runLogMayBeArchived(db);
@@ -525,7 +533,7 @@ export function createDrizzleRunLogArchiverDb(db: Db): RunLogArchiverDb {
         .where(and(
           mayBeArchived,
           sql`${heartbeatRuns.finishedAt} < ${cutoffIso}::timestamptz`,
-          notInArray(heartbeatRuns.id, excludeIds),
+          runIsNotIn(excludeIds),
         ))
         .orderBy(asc(heartbeatRuns.finishedAt))
         .limit(limit);
@@ -535,7 +543,7 @@ export function createDrizzleRunLogArchiverDb(db: Db): RunLogArchiverDb {
       return db
         .select(columns)
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), mayBeArchived, notInArray(heartbeatRuns.id, excludeIds)))
+        .where(and(eq(heartbeatRuns.companyId, companyId), mayBeArchived, runIsNotIn(excludeIds)))
         .orderBy(asc(heartbeatRuns.finishedAt))
         .limit(limit);
     },

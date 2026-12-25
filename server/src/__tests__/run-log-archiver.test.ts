@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { Readable } from "node:stream";
 import { buffer as readStreamToBuffer } from "node:stream/consumers";
@@ -766,6 +766,32 @@ describeEmbeddedPostgres("createDrizzleRunLogArchiverDb.selectAgeArchivable (rea
     const archiverDb = createDrizzleRunLogArchiverDb(db);
     const rows = await archiverDb.selectAgeArchivable(daysAgo(30), 10);
     expect(rows).toEqual([]);
+  });
+
+  it("excludes any number of runs with the same number of query parameters", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const skipped = "66666666-6666-4666-8666-666666666661";
+    const wanted = "66666666-6666-4666-8666-666666666662";
+    for (const id of [skipped, wanted]) {
+      await seedRun({
+        id, companyId, agentId, status: "succeeded", finishedAt: daysAgo(40),
+        logStore: "local_file", logRef: `co/agent/${id}.ndjson`,
+      });
+    }
+    const archiverDb = createDrizzleRunLogArchiverDb(db);
+    // More ids than the driver accepts parameters in one query (65,534).
+    const many = [skipped, ...Array.from({ length: 70_000 }, () => randomUUID())];
+    const selects = {
+      age: (excludeIds: string[]) => archiverDb.selectAgeArchivable(daysAgo(30), 10, excludeIds),
+      company: (excludeIds: string[]) => archiverDb.selectCompanyArchivableOldestFirst(companyId, 10, excludeIds),
+    };
+    for (const select of Object.values(selects)) {
+      const parameters = (excludeIds: string[]) =>
+        (select(excludeIds) as unknown as { toSQL(): { params: unknown[] } }).toSQL().params.length;
+      expect(parameters(many)).toBe(parameters([]));
+      expect((await select([])).map((row) => row.id).sort()).toEqual([skipped, wanted]);
+      expect((await select(many)).map((row) => row.id)).toEqual([wanted]);
+    }
   });
 });
 
