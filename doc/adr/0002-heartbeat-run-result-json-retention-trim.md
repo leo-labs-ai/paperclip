@@ -119,7 +119,7 @@ the one lie this metadata must never tell.
 - `PAPERCLIP_RUN_RESULT_RETENTION_DAYS` (default 30) — runs younger than this are
   never touched.
 - `PAPERCLIP_RUN_RESULT_RETENTION_INTERVAL_MS` (default 24h; first sweep ~60s
-  after boot, staggered against the run-log archiver's 30s).
+  after boot, staggered against the run-log archiver's ~2 min).
 - `PAPERCLIP_RUN_RESULT_RETENTION_BATCH_SIZE` (default 200 candidate rows per
   batch, clamped to 5,000). The ceiling is not tidiness. The trim binds one
   query parameter per id and PostgreSQL caps a statement at 65,535 of them, so a

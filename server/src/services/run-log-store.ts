@@ -292,9 +292,8 @@ async function readGunzipBytes(source: Readable, offset: number, limitBytes: num
 
 /**
  * Stream-gzip `srcAbs` → `destAbs` crash-safely (tmp → rename). Does NOT unlink
- * the source; callers decide when the raw file is safe to remove. Shared by
- * finalize (compress-on-complete) and the archiver (gzip legacy raw logs before
- * upload).
+ * the source; callers decide when the raw file is safe to remove. Used by
+ * finalize (compress-on-complete).
  */
 export async function gzipFileToGz(srcAbs: string, destAbs: string): Promise<void> {
   const tmpAbs = `${destAbs}.${randomUUID()}.tmp`;
@@ -340,71 +339,116 @@ async function sha256File(filePath: string): Promise<string> {
   });
 }
 
+/**
+ * Where a raw run log is compressed for its upload: beside the log, under one name
+ * per run. A copy that an interrupted try left behind is overwritten by the next
+ * try and removed together with the log. No reader ever looks at this name.
+ */
+export function runLogArchiveStagingPath(localLogPath: string): string {
+  return `${localLogPath.replace(/\.ndjson(?:\.gz)?$/, "")}.ndjson.archive.tmp`;
+}
+
+/** Compress `srcAbs` to `destAbs`, replacing it; size and hash are those of the bytes written. */
+async function gzipForArchive(srcAbs: string, destAbs: string): Promise<{ bytes: number; sha256: string }> {
+  const [{ size }, disk] = await Promise.all([fs.stat(srcAbs), fs.statfs(path.dirname(destAbs))]);
+  // Running logs share this volume: do not start what could fill it.
+  if (disk.bavail * disk.bsize < size) {
+    throw Object.assign(new Error("No room to compress the run log"), { code: "ENOSPC" });
+  }
+  const hash = createHash("sha256");
+  let bytes = 0;
+  await pipeline(
+    createReadStream(srcAbs),
+    createGzip(),
+    async function* (chunks: AsyncIterable<Buffer>) {
+      for await (const chunk of chunks) {
+        hash.update(chunk);
+        bytes += chunk.length;
+        yield chunk;
+      }
+    },
+    createWriteStream(destAbs, { mode: 0o600 }),
+  );
+  return { bytes, sha256: hash.digest("hex") };
+}
+
 export interface RunLogArchiveSource {
-  /** Absolute path to the gzip file to upload. */
+  /** Absolute path to the gzip file to upload: the stored `.gz`, or the staged copy of a raw log. */
   absPath: string;
+  /** Absolute path of the log's `.gz` in the run-log tree; it need not exist. */
+  canonicalGzPath: string;
   /** Relative path (posix) under the base dir, e.g. `<companyId>/<agentId>/<runId>.ndjson.gz`. */
   relPath: string;
   /** Company-scoped durable key: `<companyId>/run-logs/<agentId>/<runId>.ndjson.gz`. */
   objectKey: string;
-  /** On-disk (compressed) size in bytes. */
+  /** Compressed size in bytes. */
   bytes: number;
   /** SHA-256 of the exact compressed bytes uploaded. */
   sha256: string;
+  /** Remove the staged copy, if there is one. Call this on every exit. */
+  cleanup(): Promise<void>;
+}
+
+/** Whether a file is there. Only "no such file" means no; any other error is thrown. */
+async function fileExists(absPath: string): Promise<boolean> {
+  try {
+    await fs.stat(absPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw err;
+  }
 }
 
 /**
- * Resolve the local file backing a run-log `logRef` and guarantee it is gzipped,
- * ready for cold-archive upload. Reuses the same drift tolerance as the read
- * path: a raw legacy `.ndjson` is compressed in place (streaming gzip, then the
- * raw file is unlinked) so only a `.ndjson.gz` is ever uploaded. Throws
- * `notFound` when nothing backs the ref on disk.
+ * Resolve the local file backing a run-log `logRef` as a gzip file, ready for
+ * cold-archive upload, with the same drift tolerance as the read path. This never
+ * changes the log itself: a raw `.ndjson` is compressed to a staged copy beside it,
+ * because a resumed run may be appending to it. Throws `notFound` when nothing backs
+ * the ref on disk, and an `ENOSPC` error when the volume has no room for the copy.
  */
 export async function prepareRunLogArchiveSource(
   basePath: string,
   logRef: string,
 ): Promise<RunLogArchiveSource> {
   const direct = resolveWithin(basePath, logRef);
-  const directStat = await fs.stat(direct).catch(() => null);
-
-  let gzAbs: string;
-  if (directStat && logRef.endsWith(".gz")) {
-    gzAbs = direct;
-  } else if (directStat) {
-    // Raw `.ndjson` on disk under the exact ref: compress it, then drop the raw.
-    gzAbs = `${direct}.gz`;
-    await gzipFileToGz(direct, gzAbs);
-    await fs.unlink(direct).catch(() => undefined);
-  } else if (logRef.endsWith(".ndjson")) {
-    // Ref points at raw, but only the `.gz` exists (compress crash-window / legacy row).
-    const gzCandidate = resolveWithin(basePath, `${logRef}.gz`);
-    if (!(await fs.stat(gzCandidate).catch(() => null))) throw notFound("Run log not found");
-    gzAbs = gzCandidate;
-  } else if (logRef.endsWith(".ndjson.gz")) {
-    // Ref points at gz, but only the raw exists (gzip-failure fallback): compress it now.
-    const rawCandidate = resolveWithin(basePath, logRef.slice(0, -".gz".length));
-    if (!(await fs.stat(rawCandidate).catch(() => null))) throw notFound("Run log not found");
-    gzAbs = direct;
-    await gzipFileToGz(rawCandidate, gzAbs);
-    await fs.unlink(rawCandidate).catch(() => undefined);
-  } else {
-    throw notFound("Run log not found");
+  const isGz = logRef.endsWith(".gz");
+  const canonicalGzPath = isGz ? direct : `${direct}.gz`;
+  // The exact ref first, then its raw or compressed sibling.
+  let found = direct;
+  if (!(await fileExists(direct))) {
+    if (!logRef.endsWith(".ndjson") && !logRef.endsWith(".ndjson.gz")) throw notFound("Run log not found");
+    found = resolveWithin(basePath, isGz ? logRef.slice(0, -".gz".length) : `${logRef}.gz`);
+    if (!(await fileExists(found))) throw notFound("Run log not found");
   }
 
-  const stat = await fs.stat(gzAbs).catch(() => null);
-  if (!stat) throw notFound("Run log not found");
-  const relPath = toPosixKey(path.relative(basePath, gzAbs));
+  const relPath = toPosixKey(path.relative(basePath, canonicalGzPath));
   const [companyId, ...companyRelativePath] = relPath.split("/");
   if (!companyId || companyRelativePath.length === 0) {
     throw new Error("Invalid company-scoped run-log path");
   }
-  return {
-    absPath: gzAbs,
-    relPath,
-    objectKey: `${companyId}/${RUN_LOG_OBJECT_NAMESPACE}/${companyRelativePath.join("/")}`,
-    bytes: stat.size,
-    sha256: await sha256File(gzAbs),
+
+  const staged = found === canonicalGzPath ? null : runLogArchiveStagingPath(direct);
+  const cleanup = async () => {
+    if (staged) await fs.rm(staged, { force: true }).catch(() => undefined);
   };
+  try {
+    const content = staged
+      ? await gzipForArchive(found, staged)
+      : { bytes: (await fs.stat(found)).size, sha256: await sha256File(found) };
+    return {
+      absPath: staged ?? found,
+      canonicalGzPath,
+      relPath,
+      objectKey: `${companyId}/${RUN_LOG_OBJECT_NAMESPACE}/${companyRelativePath.join("/")}`,
+      ...content,
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }
 
 export function createDurableRunLogStore(options: DurableRunLogStoreOptions): RunLogStore {
@@ -836,7 +880,10 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       await retireInflightMirror(handle.logRef);
       await fs.rm(resolveWithin(basePath, handle.logRef), { force: true });
       await fs.rm(resolveWithin(basePath, `${handle.logRef}.gz`), { force: true });
+      await fs.rm(runLogArchiveStagingPath(resolveWithin(basePath, handle.logRef)), { force: true });
       if (s3) await s3.provider.deleteObject({ objectKey: s3Key(handle.logRef), signal, allVersions: true });
+      // The archiver may have uploaded a copy and then refused to switch the run to it.
+      await s3Reader?.deleteObject?.({ objectKey: runLogArchiveKey(handle.logRef), signal });
     },
 
     async flushInflightMirrors() {
@@ -900,11 +947,16 @@ export function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
   };
 }
 
+/** The cold-archive key of the run whose local log is `logRef`, raw or compressed. */
+function runLogArchiveKey(logRef: string): string {
+  return `${logRef.replace(/\.ndjson(?:\.gz)?$/, "").replace("/", `/${RUN_LOG_OBJECT_NAMESPACE}/`)}.ndjson.gz`;
+}
+
 export function runLogBaseRef(handle: RunLogHandle): string {
   const ref = handle.store === "s3" ? handle.logRef.replace(/^([^/]+)\/run-logs\//, "$1/") : handle.logRef;
   const base = ["local_file", "missing", "s3"].includes(handle.store) ? ref.replace(/\.ndjson(?:\.gz)?$/, "") : ref.replace(/\.archive$/, "");
   if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(base) || base.split("/").some(part => part === "." || part === "..")) throw new Error("Invalid run log reference");
-  if (handle.store === "s3" && handle.logRef !== base.replace("/", "/run-logs/") + ".ndjson.gz") throw new Error("Invalid cold run log reference");
+  if (handle.store === "s3" && handle.logRef !== runLogArchiveKey(base)) throw new Error("Invalid cold run log reference");
   return base;
 }
 
@@ -957,6 +1009,14 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
   };
 }
 
+/** Delete a cold run-log object, also one whose metadata was never saved. */
+export async function removeRunLogArchiveObject(input: { objectKey: string; signal?: AbortSignal }): Promise<void> {
+  const store = getRunLogArchiveObjectStore();
+  const metadata = await store?.find(input.objectKey);
+  if (store && metadata) await store.delete(metadata, { signal: input.signal, allVersions: true });
+  else await getRunLogArchiveStorageProvider().deleteObject({ ...input, allVersions: true });
+}
+
 let cachedStore: RunLogStore | null = null;
 
 export function getRunLogStore() {
@@ -969,12 +1029,7 @@ export function getRunLogStore() {
     basePath,
     s3: resolveRunLogS3(),
     s3Reader: {
-      async deleteObject(input) {
-        const store = getRunLogArchiveObjectStore();
-        const metadata = await store?.find(input.objectKey);
-        if (store && metadata) await store.delete(metadata, { signal: input.signal, allVersions: true });
-        else await getRunLogArchiveStorageProvider().deleteObject({ ...input, allVersions: true });
-      },
+      deleteObject: removeRunLogArchiveObject,
       async getObject(input) {
         const objectStore = getRunLogArchiveObjectStore();
         const metadata = await objectStore?.find(input.objectKey);

@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { Readable } from "node:stream";
 import { buffer as readStreamToBuffer } from "node:stream/consumers";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
+import { eq } from "drizzle-orm";
 import {
   createDrizzleRunLogArchiverDb,
   createNodeRunLogArchiverFs,
@@ -17,9 +18,21 @@ import {
   type RunLogArchiverDb,
   type RunLogArchiverStorage,
 } from "../services/run-log-archiver.ts";
+import { composeRunLogStore, createDurableRunLogStore } from "../services/run-log-store.ts";
 import { loadConfig } from "../config.ts";
 import { getRunLogArchiveStorageProvider, getStorageProvider } from "../storage/index.ts";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { createDrizzleDurableObjectMetadataStore, createObjectStore } from "../storage/object-store.ts";
+import type { StorageProvider } from "../storage/types.ts";
+import {
+  agents,
+  companies,
+  completionContracts,
+  createDb,
+  heartbeatRuns,
+  issues,
+  nativeRunFinalizations,
+  nativeRunResults,
+} from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -28,6 +41,10 @@ import {
 const NOW = new Date("2026-07-08T10:00:00.000Z");
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const daysAgo = (n: number) => new Date(NOW.getTime() - n * MS_PER_DAY);
+
+// The over-budget pass only looks at folders named after a company id.
+const COMPANY_1 = "11111111-1111-4111-8111-111111111111";
+const COMPANY_2 = "22222222-2222-4222-8222-222222222222";
 
 const TERMINAL = new Set(["succeeded", "failed", "timed_out", "cancelled"]);
 const silentLog = { info: () => {}, warn: () => {}, error: () => {} };
@@ -103,6 +120,9 @@ function fakeDb(rows: HeartbeatRunLogRow[]): RunLogArchiverDb {
       }
       return 0;
     },
+    async hasLog(runId) {
+      return rows.some((r) => r.id === runId && r.logRef !== null);
+    },
   };
 }
 
@@ -120,6 +140,7 @@ function fakeStorage(over?: Partial<RunLogArchiverStorage>): FakeStorage {
       const buf = body instanceof Readable ? await readStreamToBuffer(body) : Buffer.from(body);
       objects.set(objectKey, buf);
     }),
+    async remove(objectKey) { objects.delete(objectKey); },
     ...over,
   };
 }
@@ -232,7 +253,7 @@ describe("run-log-archiver archive flow", () => {
 describe("run-log-archiver object store adapter", () => {
   it("asks the store to keep an upload it could not verify or commit", async () => {
     const put = vi.fn(async () => ({}) as never);
-    const storage = createObjectStoreRunLogArchiverStorage({ put } as never);
+    const storage = createObjectStoreRunLogArchiverStorage({ put } as never, async () => undefined);
     await storage.put({
       companyId: "company-1",
       objectKey: "company-1/run-logs/agent-1/run-1.ndjson.gz",
@@ -281,21 +302,21 @@ describe("run-log-archiver fairness budget", () => {
   it("archives an over-budget company's oldest terminal runs until under budget; skips running; leaves other companies", async () => {
     const content = "same size payload for every run so gz sizes match\n";
     // company-1: 3 terminal (all recent → age gate would skip) + 1 running.
-    const oldest = await seedGzLog("company-1", "agent-1", "t-oldest", content);
-    const middle = await seedGzLog("company-1", "agent-1", "t-middle", content);
-    const newest = await seedGzLog("company-1", "agent-1", "t-newest", content);
-    const running = await seedGzLog("company-1", "agent-1", "r-running", content);
+    const oldest = await seedGzLog(COMPANY_1, "agent-1", "t-oldest", content);
+    const middle = await seedGzLog(COMPANY_1, "agent-1", "t-middle", content);
+    const newest = await seedGzLog(COMPANY_1, "agent-1", "t-newest", content);
+    const running = await seedGzLog(COMPANY_1, "agent-1", "r-running", content);
     // company-2: one terminal run, well under budget → untouched.
-    const other = await seedGzLog("company-2", "agent-9", "t-other", content);
+    const other = await seedGzLog(COMPANY_2, "agent-9", "t-other", content);
 
     const oneSize = (await fs.stat(path.join(base, oldest))).size;
 
     const rows = [
-      makeRow({ id: "t-oldest", logRef: oldest, finishedAt: daysAgo(3) }),
-      makeRow({ id: "t-middle", logRef: middle, finishedAt: daysAgo(2) }),
-      makeRow({ id: "t-newest", logRef: newest, finishedAt: daysAgo(1) }),
-      makeRow({ id: "r-running", logRef: running, status: "running", finishedAt: null }),
-      makeRow({ id: "t-other", companyId: "company-2", agentId: "agent-9", logRef: other, finishedAt: daysAgo(1) }),
+      makeRow({ id: "t-oldest", companyId: COMPANY_1, logRef: oldest, finishedAt: daysAgo(3) }),
+      makeRow({ id: "t-middle", companyId: COMPANY_1, logRef: middle, finishedAt: daysAgo(2) }),
+      makeRow({ id: "t-newest", companyId: COMPANY_1, logRef: newest, finishedAt: daysAgo(1) }),
+      makeRow({ id: "r-running", companyId: COMPANY_1, logRef: running, status: "running", finishedAt: null }),
+      makeRow({ id: "t-other", companyId: COMPANY_2, agentId: "agent-9", logRef: other, finishedAt: daysAgo(1) }),
     ];
 
     const storage = fakeStorage();
@@ -338,22 +359,22 @@ describe("run-log-archiver failure budgeting (Fix 4)", () => {
     // pass with nothing. Failures must not consume budget, so the older
     // age-archivable run in another company still gets archived this sweep.
     const content = "payload for sizing\n";
-    const stuck1 = await seedGzLog("company-1", "agent-1", "stuck-1", content);
-    const stuck2 = await seedGzLog("company-1", "agent-1", "stuck-2", content);
+    const stuck1 = await seedGzLog(COMPANY_1, "agent-1", "stuck-1", content);
+    const stuck2 = await seedGzLog(COMPANY_1, "agent-1", "stuck-2", content);
     const oneSize = (await fs.stat(path.join(base, stuck1))).size;
-    const ageRef = await seedGzLog("company-2", "agent-2", "age-1", content);
+    const ageRef = await seedGzLog(COMPANY_2, "agent-2", "age-1", content);
 
     const rows = [
-      makeRow({ id: "stuck-1", logRef: stuck1, finishedAt: daysAgo(1) }),
-      makeRow({ id: "stuck-2", logRef: stuck2, finishedAt: daysAgo(1) }),
-      makeRow({ id: "age-1", companyId: "company-2", agentId: "agent-2", logRef: ageRef, finishedAt: daysAgo(40) }),
+      makeRow({ id: "stuck-1", companyId: COMPANY_1, logRef: stuck1, finishedAt: daysAgo(1) }),
+      makeRow({ id: "stuck-2", companyId: COMPANY_1, logRef: stuck2, finishedAt: daysAgo(1) }),
+      makeRow({ id: "age-1", companyId: COMPANY_2, agentId: "agent-2", logRef: ageRef, finishedAt: daysAgo(40) }),
     ];
 
     const storage = fakeStorage();
     const okPut = storage.put;
     // company-1 uploads always verify-fail; company-2 verifies normally.
     storage.put = vi.fn(async (input) => {
-      if (input.companyId === "company-1") {
+      if (input.companyId === COMPANY_1) {
         throw new Error("durable object verification failed");
       }
       return okPut(input);
@@ -745,5 +766,493 @@ describeEmbeddedPostgres("createDrizzleRunLogArchiverDb.selectAgeArchivable (rea
     const archiverDb = createDrizzleRunLogArchiverDb(db);
     const rows = await archiverDb.selectAgeArchivable(daysAgo(30), 10);
     expect(rows).toEqual([]);
+  });
+
+  it("excludes any number of runs with the same number of query parameters", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const skipped = "66666666-6666-4666-8666-666666666661";
+    const wanted = "66666666-6666-4666-8666-666666666662";
+    for (const id of [skipped, wanted]) {
+      await seedRun({
+        id, companyId, agentId, status: "succeeded", finishedAt: daysAgo(40),
+        logStore: "local_file", logRef: `co/agent/${id}.ndjson`,
+      });
+    }
+    const archiverDb = createDrizzleRunLogArchiverDb(db);
+    // More ids than the driver accepts parameters in one query (65,534).
+    const many = [skipped, ...Array.from({ length: 70_000 }, () => randomUUID())];
+    const selects = {
+      age: (excludeIds: string[]) => archiverDb.selectAgeArchivable(daysAgo(30), 10, excludeIds),
+      company: (excludeIds: string[]) => archiverDb.selectCompanyArchivableOldestFirst(companyId, 10, excludeIds),
+    };
+    for (const select of Object.values(selects)) {
+      const parameters = (excludeIds: string[]) =>
+        (select(excludeIds) as unknown as { toSQL(): { params: unknown[] } }).toSQL().params.length;
+      expect(parameters(many)).toBe(parameters([]));
+      expect((await select([])).map((row) => row.id).sort()).toEqual([skipped, wanted]);
+      expect((await select(many)).map((row) => row.id)).toEqual([wanted]);
+    }
+  });
+});
+
+// "May this log be archived" is a database condition, so these tests run whole
+// sweeps against a real Postgres. Ages use the real clock: the rule asks the database's.
+describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+
+  beforeEach(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-run-log-archiver-rule-");
+    db = createDb(database.connectionString);
+  });
+
+  afterEach(async () => {
+    await database.cleanup();
+  });
+
+  const RUN_ID = "77777777-7777-7777-7777-777777777777";
+  const hoursAgo = (n: number) => new Date(Date.now() - n * 60 * 60 * 1000);
+  const PASSES = {
+    age: cfg(),
+    "over budget": cfg({ companyBudgetBytes: 0, hotRetentionDays: 3650 }),
+  };
+
+  interface Seed {
+    status?: string;
+    finishedAt?: Date | null;
+    /** Set for a native run: its coordinator's phase, or null for no coordinator row. */
+    phase?: string | null;
+    savedResult?: boolean;
+    migrated?: boolean;
+    runtimeMode?: string;
+  }
+
+  /** One run that finished 40 days ago, unless told otherwise, with a raw log on disk. */
+  async function seed(over: Seed = {}) {
+    const [company] = await db.insert(companies).values({ name: "co-1" }).returning({ id: companies.id });
+    const companyId = company!.id;
+    const [agent] = await db.insert(agents).values({ companyId, name: "agent-1" }).returning({ id: agents.id });
+    const agentId = agent!.id;
+    const [task] = await db.insert(issues).values({ companyId, title: "task" }).returning({ id: issues.id });
+    const issueId = task!.id;
+    const logRef = `${companyId}/${agentId}/${RUN_ID}.ndjson`;
+    await fs.mkdir(path.join(base, companyId, agentId), { recursive: true });
+    await fs.writeFile(path.join(base, logRef), "before\n");
+
+    const native = over.phase !== undefined;
+    const contractId = "88888888-8888-8888-8888-888888888888";
+    await db.insert(completionContracts).values({
+      id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {}, canonicalSha256: contractId,
+      createdByActorType: "system", createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: RUN_ID, companyId, agentId, status: over.status ?? "failed",
+      finishedAt: over.finishedAt === undefined ? hoursAgo(40 * 24) : over.finishedAt,
+      updatedAt: hoursAgo(40 * 24), logStore: "local_file", logRef,
+      ...(over.runtimeMode ? { runtimeMode: over.runtimeMode } : {}),
+      ...(native
+        ? { runtimeMode: "native", nativeIssueId: issueId, completionContractId: contractId, completionContractSha256: contractId }
+        : {}),
+      ...(over.migrated ? { runnerProfileJson: { legacyWorkspaceRecoveryMigration: { schema: "test" } } } : {}),
+    });
+    let resultId: string | null = null;
+    if (over.savedResult) {
+      const [result] = await db.insert(nativeRunResults).values({
+        companyId, issueId, runId: RUN_ID, completionContractId: contractId, serverFingerprint: "test",
+        schemaStatus: "accepted", resultJson: {}, canonicalSha256: "test",
+      }).returning({ id: nativeRunResults.id });
+      resultId = result!.id;
+    }
+    if (over.phase) {
+      await db.insert(nativeRunFinalizations).values({ runId: RUN_ID, companyId, issueId, phase: over.phase, resultId });
+    }
+    return { companyId, logRef };
+  }
+
+  function archiver(config: RunLogArchiverConfig, over: {
+    storage?: RunLogArchiverStorage;
+    log?: typeof silentLog;
+    files?: Partial<ReturnType<typeof createNodeRunLogArchiverFs>>;
+  } = {}) {
+    return createRunLogArchiver({
+      db: createDrizzleRunLogArchiverDb(db), storage: over.storage ?? fakeStorage(),
+      files: { ...createNodeRunLogArchiverFs(base), ...over.files },
+      config, now: () => new Date(), log: over.log ?? silentLog,
+    });
+  }
+
+  /** The one name a raw log is compressed under, beside the log. */
+  const STAGED = `${RUN_ID}.ndjson.archive.tmp`;
+
+  /** Storage that runs `during` once the first upload is stored, before the archiver goes on. */
+  function interruptedStorage(during: () => Promise<unknown>): FakeStorage {
+    const storage = fakeStorage();
+    const put = storage.put;
+    let first = true;
+    storage.put = async (input) => {
+      await put(input);
+      if (first) await during();
+      first = false;
+    };
+    return storage;
+  }
+
+  const readRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, RUN_ID)))[0]!;
+  /** The log's text, from whichever of its two local files is there; null when neither is. */
+  const readLocal = async (logRef: string) =>
+    (await exists(logRef))
+      ? fs.readFile(path.join(base, logRef), "utf8")
+      : (await exists(`${logRef}.gz`)) ? gunzipSync(await fs.readFile(path.join(base, `${logRef}.gz`))).toString("utf8") : null;
+
+  it("keeps a diagnostic line that is written just after the run finished", async () => {
+    const { logRef } = await seed({ finishedAt: hoursAgo(0) });
+    const storage = fakeStorage();
+    await archiver(PASSES["over budget"], { storage }).runSweep();
+    expect(await readLocal(logRef)).toBe("before\n");
+    await fs.appendFile(path.join(base, logRef), "late diagnostic\n");
+
+    expect(await readLocal(logRef)).toBe("before\nlate diagnostic\n");
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(storage.objects.size).toBe(0);
+  });
+
+  it.each([
+    { pass: "age", hours: 23, archived: false },
+    { pass: "age", hours: 25, archived: true },
+    { pass: "over budget", hours: 23, archived: false },
+    { pass: "over budget", hours: 25, archived: true },
+  ] as const)("$pass pass: a run that finished $hours hours ago is archived: $archived", async ({ pass, hours, archived }) => {
+    const { logRef } = await seed({ finishedAt: hoursAgo(hours) });
+    await archiver({ ...PASSES[pass], ...(pass === "age" ? { hotRetentionDays: 0 } : {}) }).runSweep();
+    expect((await readRun()).logStore).toBe(archived ? "s3" : "local_file");
+    expect(await readLocal(logRef)).toBe(archived ? null : "before\n");
+  });
+
+  it.each(["age", "over budget"] as const)("%s pass: keeps the log of a run without a finish time", async (pass) => {
+    const { logRef } = await seed({ finishedAt: null });
+    await archiver(PASSES[pass]).runSweep();
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(await readLocal(logRef)).toBe("before\n");
+  });
+
+  it.each([
+    { run: "legacy", seed: {}, archived: true },
+    { run: "native, committed", seed: { phase: "committed", savedResult: true }, archived: true },
+    { run: "native, applied", seed: { phase: "applied", savedResult: true }, archived: true },
+    // Restart recovery gives up like this without proof that the executor stopped.
+    { run: "native, given up without a result", seed: { phase: "terminal_failure" }, archived: false },
+    // The migration marker does not certify that the executor stopped either.
+    { run: "native, migrated while it waited for a retry", seed: { phase: "retryable_failure", migrated: true }, archived: false },
+    { run: "native, migrated while restart recovery could take it", seed: { phase: "observed", migrated: true }, archived: false },
+    { run: "native, waiting for a retry", seed: { phase: "retryable_failure" }, archived: false },
+    { run: "native, open to restart recovery", seed: { phase: "observed" }, archived: false },
+    // The workspace export retry sets such a run to running again.
+    { run: "native, given up with a saved result", seed: { phase: "terminal_failure", savedResult: true }, archived: false },
+    { run: "native, migrated, given up with a saved result", seed: { phase: "terminal_failure", savedResult: true, migrated: true }, archived: false },
+    { run: "native, still finalizing", seed: { phase: "workspace_finalizing", savedResult: true }, archived: false },
+    { run: "native, in a phase this code does not know", seed: { phase: "something_new", migrated: true }, archived: false },
+    { run: "native, without a coordinator", seed: { phase: null }, archived: false },
+    { run: "in a runtime mode this code does not know", seed: { runtimeMode: "something_new" }, archived: false },
+  ] as { run: string; seed: Seed; archived: boolean }[])("old run ($run) is archived: $archived, in both passes", async ({ seed: over, archived }) => {
+    const { logRef } = await seed(over);
+    for (const pass of Object.values(PASSES)) {
+      await archiver(pass).runSweep();
+      expect((await readRun()).logStore).toBe(archived ? "s3" : "local_file");
+      expect(await readLocal(logRef)).toBe(archived ? null : "before\n");
+      // Give the second pass the same start as the first.
+      await db.update(heartbeatRuns).set({ logStore: "local_file", logRef }).where(eq(heartbeatRuns.id, RUN_ID));
+      await fs.mkdir(path.dirname(path.join(base, logRef)), { recursive: true });
+      await fs.writeFile(path.join(base, logRef), "before\n");
+    }
+  });
+
+  it.each([
+    { change: "resumed", set: () => ({ status: "running", finishedAt: null }) },
+    { change: "resumed and finished again", set: () => ({ status: "succeeded", finishedAt: new Date() }) },
+  ].flatMap((c) => (["age", "over budget"] as const).map((pass) => ({ ...c, pass }))))(
+    "$pass pass: keeps the local log of a run that was $change during the upload",
+    async ({ set, pass }) => {
+      const { logRef } = await seed();
+      const storage = interruptedStorage(() => db.update(heartbeatRuns).set(set()).where(eq(heartbeatRuns.id, RUN_ID)));
+      const res = await archiver(PASSES[pass], { storage }).runSweep();
+
+      expect(storage.objects.size).toBe(1);
+      expect(res).toMatchObject({ ageArchived: 0, fairnessArchived: 0, failed: 1 });
+      expect(await readRun()).toMatchObject({ logStore: "local_file", logRef });
+      expect(await readLocal(logRef)).toBe("before\n");
+    },
+  );
+
+  it.each(["retryable_failure", "terminal_failure"])("keeps the local log of a run whose coordinator became %s during the upload", async (phase) => {
+    const { logRef } = await seed({ phase: "committed" });
+    const storage = interruptedStorage(() =>
+      db.update(nativeRunFinalizations).set({ phase }).where(eq(nativeRunFinalizations.runId, RUN_ID)));
+    await archiver(PASSES.age, { storage }).runSweep();
+    expect(storage.objects.size).toBe(1);
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(await readLocal(logRef)).toBe("before\n");
+  });
+
+  it("keeps the uploaded object when another worker archived the run during the upload", async () => {
+    const { logRef } = await seed();
+    const objectKey = `${logRef.replace("/", "/run-logs/")}.gz`;
+    const storage = interruptedStorage(() =>
+      db.update(heartbeatRuns).set({ logStore: "s3", logRef: objectKey }).where(eq(heartbeatRuns.id, RUN_ID)));
+    await archiver(PASSES.age, { storage }).runSweep();
+    expect([...storage.objects.keys()]).toEqual([objectKey]);
+    expect(await readRun()).toMatchObject({ logStore: "s3", logRef: objectKey });
+  });
+
+  it("does not mark a log missing when its run was resumed since it was selected", async () => {
+    const { logRef } = await seed();
+    await fs.unlink(path.join(base, logRef));
+    const files = createNodeRunLogArchiverFs(base);
+    const res = await archiver(PASSES.age, {
+      files: {
+        async prepareArchiveSource(ref) {
+          await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, RUN_ID));
+          return files.prepareArchiveSource(ref);
+        },
+      },
+    }).runSweep();
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(res).toMatchObject({ missing: 0, failed: 1 });
+  });
+
+  it("compresses a raw log beside it under one fixed name and leaves the growing log alone", async () => {
+    const { logRef } = await seed();
+    const rawPath = path.join(base, logRef);
+    const tmp = await fs.mkdtemp(path.join(base, "tmp-"));
+    vi.stubEnv("TMPDIR", tmp);
+    try {
+      const files = createNodeRunLogArchiverFs(base);
+      let during: string[] = [];
+      await archiver(PASSES.age, {
+        files: {
+          async prepareArchiveSource(ref) {
+            const source = await files.prepareArchiveSource(ref);
+            during = await fs.readdir(path.dirname(rawPath));
+            await fs.appendFile(rawPath, "after the resume\n");
+            await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, RUN_ID));
+            return source;
+          },
+        },
+      }).runSweep();
+      expect(during.sort()).toEqual([path.basename(logRef), STAGED]);
+      expect(await fs.readdir(path.dirname(rawPath))).toEqual([path.basename(logRef)]);
+      expect(await fs.readFile(rawPath, "utf8")).toBe("before\nafter the resume\n");
+      expect(await fs.readdir(tmp)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("overwrites what an interrupted archive try left behind", async () => {
+    const { logRef } = await seed();
+    const dir = path.dirname(path.join(base, logRef));
+    await fs.writeFile(path.join(dir, STAGED), "half of an older and much longer compressed file".repeat(10));
+    const storage = fakeStorage();
+    expect(await archiver(PASSES.age, { storage }).runSweep()).toMatchObject({ ageArchived: 1, failed: 0 });
+    expect([...storage.objects.values()].map((bytes) => gunzipSync(bytes).toString("utf8"))).toEqual(["before\n"]);
+    // Nothing is left, so the folders went too.
+    expect(await fs.readdir(base)).toEqual([]);
+  });
+
+  it("deletes what an interrupted archive try left behind together with the log", async () => {
+    const { logRef } = await seed();
+    // A worker that stops here never calls the cleanup.
+    await createNodeRunLogArchiverFs(base).prepareArchiveSource(logRef);
+    const dir = path.dirname(path.join(base, logRef));
+    expect((await fs.readdir(dir)).sort()).toEqual([path.basename(logRef), STAGED]);
+
+    const logs = composeRunLogStore(createDurableRunLogStore({ basePath: base }), null);
+    await logs.remove!({ store: "local_file", logRef });
+    expect(await fs.readdir(dir)).toEqual([]);
+  });
+
+  it.each(["before", "while"])("skips a run with one line when the volume is full %s its log is compressed", async (moment) => {
+    const { logRef } = await seed();
+    const warn = vi.fn();
+    const storage = fakeStorage();
+    const statfs = vi.spyOn(fs, "statfs").mockResolvedValue({ bavail: moment === "before" ? 0 : 1000, bsize: 1 } as never);
+    try {
+      // Both passes select this run.
+      const res = await archiver({ ...PASSES["over budget"], hotRetentionDays: 0 }, {
+        storage, log: { ...silentLog, warn },
+        ...(moment === "while" ? { files: {
+          async prepareArchiveSource() { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }); },
+        } } : {}),
+      }).runSweep();
+      expect(res).toMatchObject({ ageArchived: 0, fairnessArchived: 0, missing: 0, failed: 0 });
+    } finally {
+      statfs.mockRestore();
+    }
+    expect(warn.mock.calls).toEqual([[{ runId: RUN_ID, logRef }, expect.stringContaining("no room")]]);
+    expect(await fs.readdir(path.dirname(path.join(base, logRef)))).toEqual([path.basename(logRef)]);
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(storage.objects.size).toBe(0);
+  });
+
+  it("does not call a log missing when it cannot be read", async () => {
+    const { companyId } = await seed();
+    // A path below a symlink loop fails with ELOOP, not ENOENT.
+    await fs.symlink("loop", path.join(base, companyId, "loop"));
+    await db.update(heartbeatRuns).set({ logRef: `${companyId}/loop/run.ndjson` }).where(eq(heartbeatRuns.id, RUN_ID));
+    expect(await archiver(PASSES.age).runSweep()).toMatchObject({ missing: 0, failed: 1 });
+    expect((await readRun()).logStore).toBe("local_file");
+  });
+
+  it("keeps every log and says so once when an over-budget company has only young runs", async () => {
+    const { companyId, logRef } = await seed({ finishedAt: hoursAgo(2) });
+    const warn = vi.fn();
+    const storage = fakeStorage();
+    const res = await archiver(PASSES["over budget"], { storage, log: { ...silentLog, warn } }).runSweep();
+
+    expect(res).toMatchObject({ examined: 0, fairnessArchived: 0, missing: 0, failed: 0 });
+    expect(await readLocal(logRef)).toBe("before\n");
+    expect(storage.objects.size).toBe(0);
+    expect(warn.mock.calls).toEqual([
+      [{ companyId, bytes: "before\n".length, budgetBytes: 0 }, expect.stringContaining("over its run-log budget")],
+    ]);
+  });
+
+  it("still reports a later over-budget company once the item limit is used up", async () => {
+    const { companyId } = await seed();
+    const [later] = await db.insert(companies).values({ name: "co-2", issuePrefix: "LATER" }).returning({ id: companies.id });
+    const [agent] = await db.insert(agents).values({ companyId: later!.id, name: "agent-2" }).returning({ id: agents.id });
+    const addRun = (id: string, finishedAt: Date) => db.insert(heartbeatRuns).values({
+      id, companyId: later!.id, agentId: agent!.id, status: "failed", finishedAt, logStore: "local_file",
+      logRef: `${later!.id}/${agent!.id}/${id}.ndjson`,
+    });
+    await addRun("99999999-9999-9999-9999-999999999991", hoursAgo(2));
+    const warn = vi.fn();
+    const storage = fakeStorage();
+    const sweep = () => archiver({ ...PASSES["over budget"], itemLimit: 1 }, {
+      storage, log: { ...silentLog, warn },
+      files: { computeCompanyHotBytes: async () => new Map([[companyId, 7], [later!.id, 9]]) },
+    }).runSweep();
+
+    expect(await sweep()).toMatchObject({ examined: 1, fairnessArchived: 1 });
+    expect(warn.mock.calls).toEqual([
+      [{ companyId: later!.id, bytes: 9, budgetBytes: 0 }, expect.stringContaining("over its run-log budget")],
+    ]);
+
+    // With a log that may go, the later company only has to wait for its turn: no warning, no archive.
+    await addRun("99999999-9999-9999-9999-999999999992", hoursAgo(48));
+    await db.update(heartbeatRuns).set({ logStore: "local_file" }).where(eq(heartbeatRuns.id, RUN_ID));
+    const { logRef } = await readRun();
+    const localRef = logRef!.replace("/run-logs/", "/").replace(/\.gz$/, "");
+    await db.update(heartbeatRuns).set({ logRef: localRef }).where(eq(heartbeatRuns.id, RUN_ID));
+    await fs.mkdir(path.dirname(path.join(base, localRef)), { recursive: true });
+    await fs.writeFile(path.join(base, localRef), "before\n");
+    warn.mockClear();
+    expect(await sweep()).toMatchObject({ examined: 1, fairnessArchived: 1 });
+    expect(warn).not.toHaveBeenCalled();
+    expect(storage.objects.size).toBe(1);
+  });
+
+  it("ignores folders that are not company ids", async () => {
+    const { companyId } = await seed({ finishedAt: hoursAgo(2) });
+    await fs.mkdir(path.join(base, "backup", "agent"), { recursive: true });
+    await fs.writeFile(path.join(base, "backup", "agent", "old.ndjson"), "copy of a log\n");
+    expect([...await createNodeRunLogArchiverFs(base).computeCompanyHotBytes()]).toEqual([[companyId, "before\n".length]]);
+  });
+
+  it("still reports a later over-budget company when the lookup for an earlier one fails", async () => {
+    const { companyId } = await seed({ finishedAt: hoursAgo(2) });
+    const warn = vi.fn();
+    const error = vi.fn();
+    // Postgres refuses this id, so the real lookup fails.
+    await archiver(PASSES["over budget"], {
+      log: { ...silentLog, warn, error },
+      files: { computeCompanyHotBytes: async () => new Map([["not-a-company", 9], [companyId, 7]]) },
+    }).runSweep();
+    expect(error.mock.calls).toEqual([
+      [{ err: expect.anything(), companyId: "not-a-company" }, expect.stringContaining("lookup failed")],
+    ]);
+    expect(warn.mock.calls).toEqual([
+      [{ companyId, bytes: 7, budgetBytes: 0 }, expect.stringContaining("over its run-log budget")],
+    ]);
+  });
+
+  it.each(["age", "over budget"] as const)("%s pass: a compressed log still goes when more raw logs than the item limit do not fit", async (pass) => {
+    const { companyId, logRef } = await seed();
+    const dir = path.dirname(path.join(base, logRef));
+    const agentId = path.basename(dir);
+    const add = async (n: number, days: number, name: string, content: string | Buffer) => {
+      const id = `99999999-9999-4999-8999-${String(n).padStart(12, "0")}`;
+      await fs.writeFile(path.join(dir, `${id}${name}`), content);
+      await db.insert(heartbeatRuns).values({
+        id, companyId, agentId, status: "failed", finishedAt: hoursAgo(days * 24),
+        logStore: "local_file", logRef: `${companyId}/${agentId}/${id}${name}`,
+      });
+      return id;
+    };
+    // 30 raw logs, all older than the compressed one.
+    for (let n = 1; n < 30; n += 1) await add(n, 40 + n, ".ndjson", "raw\n");
+    const compressed = await add(30, 35, ".ndjson.gz", gzipSync("small\n"));
+
+    const warn = vi.fn();
+    const storage = fakeStorage();
+    const statfs = vi.spyOn(fs, "statfs").mockResolvedValue({ bavail: 0, bsize: 1 } as never);
+    try {
+      expect(await archiver({ ...PASSES[pass], itemLimit: 25 }, { storage, log: { ...silentLog, warn } }).runSweep())
+        .toMatchObject({ examined: 31, ageArchived: pass === "age" ? 1 : 0, fairnessArchived: pass === "age" ? 0 : 1, failed: 0 });
+    } finally {
+      statfs.mockRestore();
+    }
+    expect([...storage.objects.keys()]).toEqual([expect.stringContaining(compressed)]);
+    // Each raw log was tried once.
+    expect(new Set(warn.mock.calls.map(([fields]) => fields.runId)).size).toBe(30);
+    expect(warn).toHaveBeenCalledTimes(30);
+  });
+
+  // Known limit: an upload that was refused at the switch stays under the run's one
+  // object key, and the store never overwrites a key. Such a log stays on the local disk.
+  it("keeps the local log when an older upload of a since-grown log holds its key", async () => {
+    const { logRef } = await seed();
+    const objects = new Map<string, { bytes: Buffer; checksumSha256?: string }>();
+    const provider: StorageProvider = {
+      id: "s3",
+      backendId: "memory",
+      shared: true,
+      async putObject({ objectKey, body, checksumSha256 }) {
+        const bytes = body instanceof Readable ? await readStreamToBuffer(body) : body;
+        if (objects.has(objectKey)) throw Object.assign(new Error("Object already exists"), { status: 409 });
+        objects.set(objectKey, { bytes, checksumSha256 });
+        return {};
+      },
+      async headObject({ objectKey }) {
+        const object = objects.get(objectKey);
+        return object
+          ? { exists: true, contentLength: object.bytes.length, checksumSha256: object.checksumSha256 }
+          : { exists: false };
+      },
+      async getObject() { throw new Error("not used"); },
+      async deleteObject({ objectKey }) { objects.delete(objectKey); },
+    };
+    const store = createObjectStoreRunLogArchiverStorage(createObjectStore({
+      provider, metadata: createDrizzleDurableObjectMetadataStore(db), log: silentLog,
+    }), async () => { throw new Error("not used"); });
+    let uploads = 0;
+    const storage: RunLogArchiverStorage = {
+      ...store,
+      async put(input) {
+        await store.put(input);
+        if (++uploads > 1) return;
+        await fs.appendFile(path.join(base, logRef), "after the resume\n");
+        await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, RUN_ID));
+      },
+    };
+    const sweep = () => archiver(PASSES["over budget"], { storage }).runSweep();
+
+    expect(await sweep()).toMatchObject({ fairnessArchived: 0, failed: 1 });
+    await db.update(heartbeatRuns).set({ finishedAt: hoursAgo(48) }).where(eq(heartbeatRuns.id, RUN_ID));
+    expect(await sweep()).toMatchObject({ examined: 1, fairnessArchived: 0, failed: 1 });
+    expect(objects.size).toBe(1);
+    expect(await readRun()).toMatchObject({ logStore: "local_file", logRef });
+    expect(await readLocal(logRef)).toBe("before\nafter the resume\n");
   });
 });

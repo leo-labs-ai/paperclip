@@ -5,7 +5,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   agents,
@@ -26,9 +26,16 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import {
+  createDrizzleRunLogArchiverDb,
+  createNodeRunLogArchiverFs,
+  createObjectStoreRunLogArchiverStorage,
+  createRunLogArchiver,
+} from "../services/run-log-archiver.js";
 import { composeRunLogStore, createDurableRunLogStore, type RunLogHandle, type RunLogStore } from "../services/run-log-store.js";
 import { createObjectRunLogStore } from "../services/object-run-log-store.js";
 import { summarizeToolValue } from "../services/tool-content-guards.js";
+import { createDrizzleDurableObjectMetadataStore, createObjectStore } from "../storage/object-store.js";
 import type { StorageProvider } from "../storage/types.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -347,5 +354,60 @@ describeEmbeddedPostgres("deleting a connection's stored content leaves no copy 
     expect(await scan([first, second], logs)).toEqual([]);
     expect(await outOfScopeStillHolds(first)).toBe(true);
     expect(await outOfScopeStillHolds(second)).toBe(true);
+  });
+
+  it.each(["after", "during"])("leaves no cold copy when the content is deleted %s an upload that the archiver then refuses", async (moment) => {
+    const dir = path.join(baseDir, `cold-${moment}`);
+    const cold = memoryProvider();
+    const objectStore = createObjectStore({
+      provider: {
+        ...cold.provider, backendId: `cold-${moment}`, shared: true,
+        async putObject(input) { await cold.provider.putObject(input); return {}; },
+      },
+      metadata: createDrizzleDurableObjectMetadataStore(db),
+    });
+    const removeCold = async (objectKey: string) => {
+      const metadata = await objectStore.find(objectKey);
+      if (metadata) await objectStore.delete(metadata, { allVersions: true });
+    };
+    const local = createDurableRunLogStore({
+      basePath: dir,
+      s3Reader: { ...cold.provider, deleteObject: ({ objectKey }) => removeCold(objectKey) },
+    });
+    const logs = { ...stores(dir), local, store: composeRunLogStore(local, null) };
+    const base = await seedCompany();
+    const marker = `CANARY${randomUUID().replace(/-/g, "")}`;
+    const flow = await seedConnectionFlow(base, logs, marker);
+    const run = eq(heartbeatRuns.id, flow.callingRunId);
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", finishedAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }).where(run);
+
+    const service = createConnectionContentDeletion(db, { runLogStore: () => logs.store });
+    const deleteContent = async () => {
+      const { deletion } = await service.request(flow.connection, { actorType: "user", actorId: "board-user" });
+      await drain(service, [deletion.id]);
+    };
+    const storage = createObjectStoreRunLogArchiverStorage(objectStore, removeCold);
+    // Checked after the sweep: the archiver catches whatever is thrown inside an upload.
+    let uploaded: string[] = [];
+    const archiver = createRunLogArchiver({
+      db: createDrizzleRunLogArchiverDb(db),
+      storage: {
+        ...storage,
+        async put(input) {
+          await (moment === "during" ? deleteContent() : db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(run));
+          await storage.put(input);
+          uploaded = [...cold.objects.keys()];
+        },
+      },
+      files: createNodeRunLogArchiverFs(dir),
+      config: { mode: "s3", storageEnabled: true, hotRetentionDays: 0, companyBudgetBytes: Number.MAX_SAFE_INTEGER, itemLimit: 10 },
+      now: () => new Date(),
+    });
+    expect(await archiver.runSweep()).toMatchObject({ ageArchived: 0, failed: 1 });
+    expect(uploaded).toEqual([expect.stringContaining(`/${flow.callingRunId}.ndjson.gz`)]);
+    if (moment === "after") await deleteContent();
+
+    expect([...cold.objects.keys()]).toEqual([]);
+    expect(await scan([marker], logs)).toEqual([]);
   });
 });
