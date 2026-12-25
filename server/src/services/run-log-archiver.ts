@@ -1,7 +1,7 @@
 import { createReadStream, promises as fs } from "node:fs";
 import type { Readable } from "node:stream";
 import path from "node:path";
-import { and, asc, eq, exists, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
 import { createDb, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import type { Config } from "../config.js";
@@ -67,10 +67,10 @@ export interface HeartbeatRunLogRow {
 
 /** DB port: every method applies the archive rule (`runLogMayBeArchived`). */
 export interface RunLogArchiverDb {
-  /** Archivable runs that finished before `cutoff`, oldest first. */
-  selectAgeArchivable(cutoff: Date, limit: number): Promise<HeartbeatRunLogRow[]>;
-  /** Archivable runs for one company, oldest first (ignores the hot-retention cutoff). */
-  selectCompanyArchivableOldestFirst(companyId: string, limit: number): Promise<HeartbeatRunLogRow[]>;
+  /** Archivable runs that finished before `cutoff`, oldest first, without `excludeIds`. */
+  selectAgeArchivable(cutoff: Date, limit: number, excludeIds?: string[]): Promise<HeartbeatRunLogRow[]>;
+  /** The same for one company, ignoring the hot-retention cutoff. */
+  selectCompanyArchivableOldestFirst(companyId: string, limit: number, excludeIds?: string[]): Promise<HeartbeatRunLogRow[]>;
   /**
    * Conditionally flip a run's tier pointer to `s3` and repoint its logRef at
    * the object key — ONLY if the rule still allows it. Returns the number of
@@ -342,8 +342,21 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
       // failures are bounded separately by MAX_ARCHIVE_FAILURES_PER_SWEEP.
       let budget = deps.config.itemLimit;
       const failureCapReached = () => result.failed >= MAX_ARCHIVE_FAILURES_PER_SWEEP;
-      // Runs without room for their compressed copy: the age pass does not try them again.
-      const noRoom = new Set<string>();
+      // Runs that stayed local in this sweep: they are not picked again in it.
+      const stayed = new Set<string>();
+      let noRoom = 0;
+      /**
+       * The rows of `select`. When some had no room for their compressed copy, ask
+       * again without them, so they do not use up the limit of the query and the logs
+       * that are already compressed still get their turn.
+       */
+      async function* candidates(select: (excludeIds: string[]) => Promise<HeartbeatRunLogRow[]>) {
+        let before: number;
+        do {
+          before = noRoom;
+          yield* await select([...stayed]);
+        } while (noRoom > before);
+      }
 
       // ---- Fairness pass: over-budget companies first, ignoring hot retention. ----
       try {
@@ -354,35 +367,36 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
           let bytes = initialBytes;
           // With no archive action left, one row is enough to tell whether the
           // company needs the warning below; the loop then archives nothing.
-          const limit = budget > 0 && !failureCapReached() ? budget : 1;
-          let rows: HeartbeatRunLogRow[];
+          const select = (excludeIds: string[]) => deps.db.selectCompanyArchivableOldestFirst(
+            companyId, budget > 0 && !failureCapReached() ? budget : 1, excludeIds);
+          let found = false;
           try {
-            rows = await deps.db.selectCompanyArchivableOldestFirst(companyId, limit);
+            for await (const row of candidates(select)) {
+              found = true;
+              if (bytes <= deps.config.companyBudgetBytes || budget <= 0 || failureCapReached()) break;
+              result.examined += 1;
+              const r = await archiveOne(row);
+              if (r.outcome === "archived") {
+                bytes -= r.freed;
+                budget -= 1;
+                result.fairnessArchived += 1;
+              } else if (r.outcome === "missing") {
+                result.missing += 1;
+              } else {
+                stayed.add(row.id);
+                if (r.outcome === "no_room") noRoom += 1;
+                else result.failed += 1;
+              }
+            }
           } catch (err) {
             log.error({ err, companyId }, "run-log archiver: lookup failed for an over-budget company; going on with the next one");
             continue;
           }
-          if (rows.length === 0) {
+          if (!found) {
             log.warn(
               { companyId, bytes, budgetBytes: deps.config.companyBudgetBytes },
               "run-log archiver: company is over its run-log budget but no log may be archived yet; keeping all files",
             );
-          }
-          for (const row of rows) {
-            if (bytes <= deps.config.companyBudgetBytes || budget <= 0 || failureCapReached()) break;
-            result.examined += 1;
-            const r = await archiveOne(row);
-            if (r.outcome === "archived") {
-              bytes -= r.freed;
-              budget -= 1;
-              result.fairnessArchived += 1;
-            } else if (r.outcome === "missing") {
-              result.missing += 1;
-            } else if (r.outcome === "no_room") {
-              noRoom.add(row.id);
-            } else {
-              result.failed += 1;
-            }
           }
         }
       } catch (err) {
@@ -393,10 +407,8 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
       try {
         if (budget > 0 && !failureCapReached()) {
           const cutoff = new Date(deps.now().getTime() - deps.config.hotRetentionDays * MS_PER_DAY);
-          const rows = await deps.db.selectAgeArchivable(cutoff, budget);
-          for (const row of rows) {
+          for await (const row of candidates((excludeIds) => deps.db.selectAgeArchivable(cutoff, budget, excludeIds))) {
             if (budget <= 0 || failureCapReached()) break;
-            if (noRoom.has(row.id)) continue;
             result.examined += 1;
             const r = await archiveOne(row);
             if (r.outcome === "archived") {
@@ -404,8 +416,10 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
               result.ageArchived += 1;
             } else if (r.outcome === "missing") {
               result.missing += 1;
-            } else if (r.outcome !== "no_room") {
-              result.failed += 1;
+            } else {
+              stayed.add(row.id);
+              if (r.outcome === "no_room") noRoom += 1;
+              else result.failed += 1;
             }
           }
         }
@@ -496,7 +510,7 @@ export function createDrizzleRunLogArchiverDb(db: Db): RunLogArchiverDb {
   } as const;
 
   return {
-    selectAgeArchivable(cutoff, limit) {
+    selectAgeArchivable(cutoff, limit, excludeIds = []) {
       // postgres-js binds raw `sql` template parameters without Drizzle's
       // column-aware serialization (that only applies to typed column values,
       // e.g. `.set({ updatedAt: now })`). Handing it a bare `Date` here fails
@@ -508,16 +522,20 @@ export function createDrizzleRunLogArchiverDb(db: Db): RunLogArchiverDb {
       return db
         .select(columns)
         .from(heartbeatRuns)
-        .where(and(mayBeArchived, sql`${heartbeatRuns.finishedAt} < ${cutoffIso}::timestamptz`))
+        .where(and(
+          mayBeArchived,
+          sql`${heartbeatRuns.finishedAt} < ${cutoffIso}::timestamptz`,
+          notInArray(heartbeatRuns.id, excludeIds),
+        ))
         .orderBy(asc(heartbeatRuns.finishedAt))
         .limit(limit);
     },
 
-    selectCompanyArchivableOldestFirst(companyId, limit) {
+    selectCompanyArchivableOldestFirst(companyId, limit, excludeIds = []) {
       return db
         .select(columns)
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), mayBeArchived))
+        .where(and(eq(heartbeatRuns.companyId, companyId), mayBeArchived, notInArray(heartbeatRuns.id, excludeIds)))
         .orderBy(asc(heartbeatRuns.finishedAt))
         .limit(limit);
     },

@@ -1151,6 +1151,38 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     ]);
   });
 
+  it.each(["age", "over budget"] as const)("%s pass: a compressed log still goes when more raw logs than the item limit do not fit", async (pass) => {
+    const { companyId, logRef } = await seed();
+    const dir = path.dirname(path.join(base, logRef));
+    const agentId = path.basename(dir);
+    const add = async (n: number, days: number, name: string, content: string | Buffer) => {
+      const id = `99999999-9999-4999-8999-${String(n).padStart(12, "0")}`;
+      await fs.writeFile(path.join(dir, `${id}${name}`), content);
+      await db.insert(heartbeatRuns).values({
+        id, companyId, agentId, status: "failed", finishedAt: hoursAgo(days * 24),
+        logStore: "local_file", logRef: `${companyId}/${agentId}/${id}${name}`,
+      });
+      return id;
+    };
+    // 30 raw logs, all older than the compressed one.
+    for (let n = 1; n < 30; n += 1) await add(n, 40 + n, ".ndjson", "raw\n");
+    const compressed = await add(30, 35, ".ndjson.gz", gzipSync("small\n"));
+
+    const warn = vi.fn();
+    const storage = fakeStorage();
+    const statfs = vi.spyOn(fs, "statfs").mockResolvedValue({ bavail: 0, bsize: 1 } as never);
+    try {
+      expect(await archiver({ ...PASSES[pass], itemLimit: 25 }, { storage, log: { ...silentLog, warn } }).runSweep())
+        .toMatchObject({ examined: 31, ageArchived: pass === "age" ? 1 : 0, fairnessArchived: pass === "age" ? 0 : 1, failed: 0 });
+    } finally {
+      statfs.mockRestore();
+    }
+    expect([...storage.objects.keys()]).toEqual([expect.stringContaining(compressed)]);
+    // Each raw log was tried once.
+    expect(new Set(warn.mock.calls.map(([fields]) => fields.runId)).size).toBe(30);
+    expect(warn).toHaveBeenCalledTimes(30);
+  });
+
   // Known limit: an upload that was refused at the switch stays under the run's one
   // object key, and the store never overwrites a key. Such a log stays on the local disk.
   it("keeps the local log when an older upload of a since-grown log holds its key", async () => {
