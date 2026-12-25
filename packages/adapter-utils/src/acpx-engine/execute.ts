@@ -69,6 +69,8 @@ import {
   describeWorkspaceRestoreFailure,
 } from "../workspace-restore-merge.js";
 import {
+  MAX_CAPTURE_BYTES,
+  appendWithByteCap,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   applyPaperclipWorkspaceEnv,
@@ -190,11 +192,36 @@ const defaultModuleDir = path.dirname(fileURLToPath(import.meta.url));
 const PAPERCLIP_MANAGED_CODEX_SKILLS_MANIFEST = ".paperclip-managed-skills.json";
 const BENIGN_NES_CLOSE_STDERR = /method: ['"]nes\/close['"].*-32601/;
 
-function routeChildStderr(state: ChildStderrState, chunk: string) {
-  if (state.logPath) {
-    fsSync.mkdirSync(path.dirname(state.logPath), { recursive: true });
-    fsSync.appendFileSync(state.logPath, chunk);
+/**
+ * Append to a run's child stderr log and keep the file within MAX_CAPTURE_BYTES.
+ * A log that would pass the cap is rewritten with its newest half, because the
+ * end of the log is what explains a failed run.
+ */
+function appendChildStderrLog(logPath: string, chunk: string) {
+  fsSync.mkdirSync(path.dirname(logPath), { recursive: true });
+  const size = fsSync.statSync(logPath, { throwIfNoEntry: false })?.size ?? 0;
+  if (size + Buffer.byteLength(chunk, "utf8") <= MAX_CAPTURE_BYTES) {
+    fsSync.appendFileSync(logPath, chunk);
+    return;
   }
+  const keepBytes = MAX_CAPTURE_BYTES / 2;
+  const newest = Buffer.alloc(Math.min(size, keepBytes));
+  if (newest.length > 0) {
+    const fd = fsSync.openSync(logPath, "r");
+    try {
+      fsSync.readSync(fd, newest, 0, newest.length, size - newest.length);
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  }
+  fsSync.writeFileSync(
+    logPath,
+    `[paperclip] Older ACPX child stderr dropped: size cap ${MAX_CAPTURE_BYTES} bytes reached.\n${appendWithByteCap(newest.toString("utf8"), chunk, keepBytes)}`,
+  );
+}
+
+function routeChildStderr(state: ChildStderrState, chunk: string) {
+  if (state.logPath) appendChildStderrLog(state.logPath, chunk);
   const combined = state.pendingLiveLine + chunk;
   const lastNewline = combined.lastIndexOf("\n");
   if (lastNewline < 0) {

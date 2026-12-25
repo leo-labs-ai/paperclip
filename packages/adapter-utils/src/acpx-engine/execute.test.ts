@@ -51,7 +51,7 @@ import {
   ACPX_STALLED_TOOL_TIMEOUT_MS,
 } from "./constants.js";
 import { sessionCodec } from "./session-codec.js";
-import { resolvePaperclipInstanceRootForAdapter, runChildProcess } from "../server-utils.js";
+import { MAX_CAPTURE_BYTES, resolvePaperclipInstanceRootForAdapter, runChildProcess } from "../server-utils.js";
 import { createPromptContextFixture } from "../test-fixtures/prompt-context.js";
 import { setExpensiveWorkspaceGitExecutor } from "../git-workspace-sync.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
@@ -2897,6 +2897,55 @@ describe("shared ACPX engine runtime behavior", () => {
     const runLog = await fs.readFile(path.join(stateDir, "run-stderr", "run-nes-close-1.log"), "utf8");
     expect(runLog).toContain("nes/close");
     expect(runLog).toContain("some genuine crash");
+  });
+
+  it("bounds the child stderr log of a noisy run and keeps the newest output", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const logPath = path.join(stateDir, "run-stderr", "run-noisy-1.log");
+    const chunk = `${"noisy provider output ".repeat(3_000)}\n`;
+    const writeSpy = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+    const logs: Array<{ stream: string; text: string }> = [];
+    let largestLogBytes = 0;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options: AcpRuntimeOptions & AcpxAgentSpawnHooks) => ({
+        ...buildRuntime(),
+        ensureSession: async () => {
+          options.onAgentStderr?.("first line of the run\n");
+          for (let written = 0; written < 3 * MAX_CAPTURE_BYTES; written += chunk.length) {
+            options.onAgentStderr?.(chunk);
+            largestLogBytes = Math.max(largestLogBytes, (await fs.stat(logPath)).size);
+          }
+          options.onAgentStderr?.("fatal: provider crashed\n");
+          throw new Error("session/new failed");
+        },
+      }) as never,
+    });
+    try {
+      const result = await execute({
+        runId: "run-noisy-1",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir },
+        context: {},
+        onLog: async (stream: "stdout" | "stderr", text: string) => {
+          logs.push({ stream, text });
+        },
+        onMeta: async () => {},
+      } as never);
+      expect(result.exitCode).toBe(1);
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    expect(largestLogBytes).toBeLessThanOrEqual(MAX_CAPTURE_BYTES);
+    const runLog = await fs.readFile(logPath, "utf8");
+    expect(runLog.startsWith("[paperclip] Older ACPX child stderr dropped")).toBe(true);
+    expect(runLog).not.toContain("first line of the run");
+    expect(runLog.length).toBeGreaterThan(MAX_CAPTURE_BYTES / 4);
+    expect(runLog.endsWith("fatal: provider crashed\n")).toBe(true);
+    const tail = logs.find((entry) => entry.stream === "stderr" && entry.text.includes("ACPX child stderr tail"));
+    expect(tail?.text).toContain("fatal: provider crashed");
   });
 
   it("routes reused warm-runtime stderr to the current run log", async () => {
