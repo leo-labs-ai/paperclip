@@ -70,7 +70,7 @@ on any row mutation. `finished_at` is the primary, `updated_at` a defensive fall
   or `off`. When disabled/unavailable the sweeper logs one line and never schedules.
 - `PAPERCLIP_RUN_LOG_HOT_RETENTION_DAYS` (default 30)
 - `PAPERCLIP_RUN_LOG_COMPANY_BUDGET_BYTES` (default 5 GiB)
-- `PAPERCLIP_RUN_LOG_SWEEP_INTERVAL_MS` (default 1h; first sweep ~30s after boot)
+- `PAPERCLIP_RUN_LOG_SWEEP_INTERVAL_MS` (default 1h; first sweep ~2 min after boot)
 - `PAPERCLIP_RUN_LOG_SWEEP_ITEM_LIMIT` (default 200 archive actions per sweep, fairness
   + age combined; sequential, no unbounded concurrency)
 
