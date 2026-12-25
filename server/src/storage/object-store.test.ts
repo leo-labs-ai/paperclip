@@ -399,6 +399,27 @@ describe("durable object store", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it("does not delete an object that the check says is absent", async () => {
+    const deleteObject = vi.fn(async () => {});
+    const { provider, metadata, rows } = fixture({
+      async headObject() { return { exists: false }; },
+      deleteObject,
+    });
+    const body = Buffer.from("expected");
+
+    await expect(createObjectStore({ provider, metadata }).put({
+      companyId: "company-1",
+      kind: "asset",
+      objectKey: "company-1/assets/random-1",
+      contentType: "application/octet-stream",
+      body,
+      contentLength: body.length,
+      sha256: sha256(body),
+    })).rejects.toThrow("Durable object verification failed");
+    expect(deleteObject).not.toHaveBeenCalled();
+    expect(rows).toHaveLength(0);
+  });
+
   it("says an upload may be left behind when its removal fails too", async () => {
     const { provider, metadata } = fixture({
       async deleteObject() { throw new Error("storage unavailable"); },

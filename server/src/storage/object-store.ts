@@ -228,7 +228,7 @@ export function createObjectStore(deps: {
         ? "length"
         : head.checksumSha256 && head.checksumSha256 !== checksumSha256 ? "checksum" : null;
       if (mismatch) {
-        await removeUpload(input, head.version ?? upload.version);
+        if (head.exists) await removeUpload(input, head.version ?? upload.version);
         throw new Error(`Durable object verification failed: ${mismatch} mismatch`);
       }
 
