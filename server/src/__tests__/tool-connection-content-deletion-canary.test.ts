@@ -387,6 +387,8 @@ describeEmbeddedPostgres("deleting a connection's stored content leaves no copy 
       await drain(service, [deletion.id]);
     };
     const storage = createObjectStoreRunLogArchiverStorage(objectStore, removeCold);
+    // Checked after the sweep: the archiver catches whatever is thrown inside an upload.
+    let uploaded: string[] = [];
     const archiver = createRunLogArchiver({
       db: createDrizzleRunLogArchiverDb(db),
       storage: {
@@ -394,7 +396,7 @@ describeEmbeddedPostgres("deleting a connection's stored content leaves no copy 
         async put(input) {
           await (moment === "during" ? deleteContent() : db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(run));
           await storage.put(input);
-          expect(cold.objects.size).toBe(1);
+          uploaded = [...cold.objects.keys()];
         },
       },
       files: createNodeRunLogArchiverFs(dir),
@@ -402,6 +404,7 @@ describeEmbeddedPostgres("deleting a connection's stored content leaves no copy 
       now: () => new Date(),
     });
     expect(await archiver.runSweep()).toMatchObject({ ageArchived: 0, failed: 1 });
+    expect(uploaded).toEqual([expect.stringContaining(`/${flow.callingRunId}.ndjson.gz`)]);
     if (moment === "after") await deleteContent();
 
     expect([...cold.objects.keys()]).toEqual([]);
