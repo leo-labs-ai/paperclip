@@ -7,7 +7,9 @@ import {
   type DurableObjectKind,
   type DurableObjectStatus,
 } from "@paperclipai/db";
+import { isDefiniteInsertRejection } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
+import { cleanupStorageFailure, STORAGE_FAILURE_CLEANUP_MS } from "./failure-cleanup.js";
 import type { StorageProvider } from "./types.js";
 
 export type { DurableObjectKind, DurableObjectStatus };
@@ -45,6 +47,13 @@ export interface ObjectStorePutInput {
   signal?: AbortSignal;
   contentLength: number;
   sha256: string;
+  /**
+   * Keep the uploaded object when its check or its metadata commit fails. Set this
+   * only when a later put uses the same key and can adopt the object. By default the
+   * upload is removed, because nothing would ever find an object under a random key,
+   * unless the commit failed in a way that may still have stored the row.
+   */
+  keepUnverifiedUpload?: boolean;
 }
 
 function assertKeyScope(input: Pick<ObjectStorePutInput, "companyId" | "objectKey">): void {
@@ -101,7 +110,7 @@ export function createObjectStore(deps: {
   log?: Pick<typeof logger, "warn">;
 }): ObjectStore {
   const log = deps.log ?? logger;
-  const warnKept = (err: unknown, input: ObjectStorePutInput) =>
+  const warnUncommitted = (err: unknown, input: ObjectStorePutInput, message: string) =>
     log.warn(
       {
         err,
@@ -111,8 +120,31 @@ export function createObjectStore(deps: {
         objectKey: input.objectKey,
         bytes: input.contentLength,
       },
-      "durable object uploaded but not committed; kept, and may have no metadata row until the next put",
+      message,
     );
+  const removeUpload = async (input: ObjectStorePutInput, version: string | undefined) => {
+    let removed = false;
+    let failure: unknown = new Error(`Storage delete timed out after ${STORAGE_FAILURE_CLEANUP_MS} ms`);
+    await cleanupStorageFailure(async (signal) => {
+      try {
+        await deps.provider.deleteObject({ objectKey: input.objectKey, version, signal });
+        removed = true;
+      } catch (err) {
+        if (!signal.aborted) failure = err;
+      }
+    });
+    if (!removed) {
+      warnUncommitted(failure, input,
+        "durable object uploaded but not committed, and could not be removed; it may stay in storage without a metadata row");
+    }
+  };
+  const settleUncommitted = async (err: unknown, input: ObjectStorePutInput, version: string | undefined) => {
+    if (input.keepUnverifiedUpload) {
+      warnUncommitted(err, input, "durable object uploaded but not committed; kept so a later put of the same key can adopt it");
+    } else {
+      await removeUpload(input, version);
+    }
+  };
 
   return {
     shared: deps.provider.shared,
@@ -196,24 +228,21 @@ export function createObjectStore(deps: {
         });
       }
 
-      // Another writer may already have adopted this object, so it is removed only when
-      // it is provably wrong. If the check or the commit fails, the next put adopts it.
+      // With keepUnverifiedUpload another writer may already have adopted this object,
+      // so it is removed only when it is provably wrong.
       const head = await deps.provider.headObject({
         objectKey: input.objectKey,
         version: upload.version,
         signal: input.signal,
-      }).catch((err: unknown) => {
-        warnKept(err, input);
+      }).catch(async (err: unknown) => {
+        await settleUncommitted(err, input, upload.version);
         throw err;
       });
       const mismatch = !head.exists || head.contentLength !== input.contentLength
         ? "length"
         : head.checksumSha256 && head.checksumSha256 !== checksumSha256 ? "checksum" : null;
       if (mismatch) {
-        await deps.provider.deleteObject({
-          objectKey: input.objectKey,
-          version: head.version ?? upload.version,
-        }).catch(() => undefined);
+        if (head.exists) await removeUpload(input, head.version ?? upload.version);
         throw new Error(`Durable object verification failed: ${mismatch} mismatch`);
       }
 
@@ -229,8 +258,14 @@ export function createObjectStore(deps: {
         version: head.version ?? upload.version ?? null,
         etag: head.etag ?? upload.etag ?? null,
         verifiedAt: new Date(),
-      }).catch((err: unknown) => {
-        warnKept(err, input);
+      }).catch(async (err: unknown) => {
+        if (input.keepUnverifiedUpload || isDefiniteInsertRejection(err)) {
+          await settleUncommitted(err, input, head.version ?? upload.version);
+        } else {
+          // The row may exist although the call failed. An orphan object is harmless;
+          // a row without its object is a lost backup.
+          warnUncommitted(err, input, "durable object uploaded, and its metadata row may have been stored; object kept");
+        }
         throw err;
       });
     },

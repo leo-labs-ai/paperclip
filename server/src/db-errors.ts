@@ -50,3 +50,21 @@ export function isForeignKeyViolation(error: unknown): boolean {
   }
   return false;
 }
+
+/**
+ * True only when Postgres answered that it rejected the statement: a data error,
+ * a constraint other than a unique one, or a schema or permission error (SQLSTATE
+ * classes 22, 23 and 42). A lost connection, a shutdown or a timeout can arrive
+ * after the row was stored, and a unique violation means a row is already there.
+ */
+export function isDefiniteInsertRejection(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current && typeof current === "object"; depth += 1) {
+    const candidate = current as { code?: unknown; cause?: unknown };
+    if (typeof candidate.code === "string") {
+      return candidate.code !== UNIQUE_VIOLATION && /^(22|23|42)[0-9A-Z]{3}$/.test(candidate.code);
+    }
+    current = candidate.cause;
+  }
+  return false;
+}

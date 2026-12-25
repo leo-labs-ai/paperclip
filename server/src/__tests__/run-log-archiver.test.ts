@@ -9,6 +9,7 @@ import { gzipSync, gunzipSync } from "node:zlib";
 import {
   createDrizzleRunLogArchiverDb,
   createNodeRunLogArchiverFs,
+  createObjectStoreRunLogArchiverStorage,
   createRunLogArchiver,
   resolveRunLogArchiverConfig,
   type HeartbeatRunLogRow,
@@ -225,6 +226,22 @@ describe("run-log-archiver archive flow", () => {
     expect(res.failed).toBe(1);
     expect(rows[0]!.logStore).toBe("local_file");
     expect(await exists(logRef)).toBe(true);
+  });
+});
+
+describe("run-log-archiver object store adapter", () => {
+  it("asks the store to keep an upload it could not verify or commit", async () => {
+    const put = vi.fn(async () => ({}) as never);
+    const storage = createObjectStoreRunLogArchiverStorage({ put } as never);
+    await storage.put({
+      companyId: "company-1",
+      objectKey: "company-1/run-logs/agent-1/run-1.ndjson.gz",
+      body: Buffer.from("gz"),
+      contentType: "application/gzip",
+      contentLength: 2,
+      sha256: "0".repeat(64),
+    });
+    expect(put).toHaveBeenCalledWith(expect.objectContaining({ kind: "run_log", keepUnverifiedUpload: true }));
   });
 });
 
