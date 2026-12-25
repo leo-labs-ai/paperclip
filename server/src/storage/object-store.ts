@@ -7,6 +7,7 @@ import {
   type DurableObjectKind,
   type DurableObjectStatus,
 } from "@paperclipai/db";
+import { isDefiniteInsertRejection } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { cleanupStorageFailure, STORAGE_FAILURE_CLEANUP_MS } from "./failure-cleanup.js";
 import type { StorageProvider } from "./types.js";
@@ -49,7 +50,8 @@ export interface ObjectStorePutInput {
   /**
    * Keep the uploaded object when its check or its metadata commit fails. Set this
    * only when a later put uses the same key and can adopt the object. By default the
-   * upload is removed, because nothing would ever find an object under a random key.
+   * upload is removed, because nothing would ever find an object under a random key,
+   * unless the commit failed in a way that may still have stored the row.
    */
   keepUnverifiedUpload?: boolean;
 }
@@ -257,7 +259,13 @@ export function createObjectStore(deps: {
         etag: head.etag ?? upload.etag ?? null,
         verifiedAt: new Date(),
       }).catch(async (err: unknown) => {
-        await settleUncommitted(err, input, head.version ?? upload.version);
+        if (input.keepUnverifiedUpload || isDefiniteInsertRejection(err)) {
+          await settleUncommitted(err, input, head.version ?? upload.version);
+        } else {
+          // The row may exist although the call failed. An orphan object is harmless;
+          // a row without its object is a lost backup.
+          warnUncommitted(err, input, "durable object uploaded, and its metadata row may have been stored; object kept");
+        }
         throw err;
       });
     },

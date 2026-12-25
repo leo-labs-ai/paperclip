@@ -16,6 +16,11 @@ async function readerDrain(result: ReturnType<ReturnType<typeof createStorageSer
   await buffer(object.stream);
 }
 
+/** A driver failure as Drizzle throws it: the code is only on the cause. */
+function failedInsert(code: string, message: string): Error {
+  return new Error(`Failed query: ${message}`, { cause: Object.assign(new Error(message), { code }) });
+}
+
 function fixture(overrides: Partial<StorageProvider> = {}) {
   const objects = new Map<string, Buffer>();
   const provider: StorageProvider = {
@@ -382,7 +387,7 @@ describe("durable object store", () => {
     { step: "commit", kind: "database_backup" as const, companyId: null, objectKey: "system/database-backups/random-1.sql.gz" },
   ])("removes a $kind upload by default when its $step fails", async ({ step, kind, companyId, objectKey }) => {
     const { provider, metadata, objects } = fixture();
-    const fail = async () => { throw new Error(`${step} unavailable`); };
+    const fail = async () => { throw failedInsert("23514", `${step} unavailable`); };
     const warn = vi.fn();
     const store = createObjectStore({
       provider: step === "check" ? { ...provider, headObject: fail } : provider,
@@ -403,6 +408,42 @@ describe("durable object store", () => {
     expect(objects.has(objectKey)).toBe(false);
     expect(warn).not.toHaveBeenCalled();
   });
+
+  it.each(["CONNECTION_CLOSED", "ECONNRESET", "08006", "57P01", "23505"])(
+    "keeps a backup object when its row was stored but the commit rejects with %s",
+    async (code) => {
+      const deleteObject = vi.fn(async () => {});
+      const { provider, metadata, rows } = fixture({ deleteObject });
+      const failure = failedInsert(code, "commit answer lost");
+      const warn = vi.fn();
+      const store = createObjectStore({
+        provider,
+        metadata: { ...metadata, commit: async (row) => { await metadata.commit(row); throw failure; } },
+        log: { warn },
+      });
+      const body = Buffer.from("manifest");
+      const objectKey = "system/database-backups/random-1.sql.gz.manifest.json";
+
+      await expect(store.put({
+        companyId: null,
+        kind: "database_backup",
+        objectKey,
+        contentType: "application/json",
+        body,
+        contentLength: body.length,
+        sha256: sha256(body),
+      })).rejects.toBe(failure);
+      expect(deleteObject).not.toHaveBeenCalled();
+      expect(rows).toHaveLength(1);
+      const stored = await store.find(objectKey);
+      expect(await buffer(await store.get(stored!))).toEqual(body);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ err: failure, objectKey }),
+        expect.stringContaining("may have been stored"),
+      );
+    },
+  );
 
   it("does not delete an object that the check says is absent", async () => {
     const deleteObject = vi.fn(async () => {});
@@ -432,7 +473,7 @@ describe("durable object store", () => {
     const warn = vi.fn();
     const store = createObjectStore({
       provider,
-      metadata: { ...metadata, commit: async () => { throw new Error("database unavailable"); } },
+      metadata: { ...metadata, commit: async () => { throw failedInsert("23514", "row rejected"); } },
       log: { warn },
     });
     const body = Buffer.from("shared bytes");
@@ -445,7 +486,7 @@ describe("durable object store", () => {
       body,
       contentLength: body.length,
       sha256: sha256(body),
-    })).rejects.toThrow("database unavailable");
+    })).rejects.toThrow("row rejected");
     expect(warn).toHaveBeenCalledOnce();
     expect(warn).toHaveBeenCalledWith(
       expect.objectContaining({ objectKey: "company-1/assets/random-1" }),
@@ -462,7 +503,7 @@ describe("durable object store", () => {
     try {
       const deleteObject = vi.fn<StorageProvider["deleteObject"]>(() => new Promise(() => {}));
       const { provider, metadata } = fixture({ deleteObject });
-      const fail = async () => { throw new Error(`${step} unavailable`); };
+      const fail = async () => { throw failedInsert("23514", `${step} unavailable`); };
       if (step === "check") provider.headObject = fail;
       if (step === "mismatch") provider.headObject = async () => ({ exists: true, contentLength: 999, version: "v1" });
       if (step === "commit") metadata.commit = fail;
