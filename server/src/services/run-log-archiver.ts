@@ -335,11 +335,13 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
       try {
         const companyBytes = await deps.files.computeCompanyHotBytes();
         for (const [companyId, initialBytes] of companyBytes) {
-          if (budget <= 0 || failureCapReached()) break;
           if (initialBytes <= deps.config.companyBudgetBytes) continue;
 
           let bytes = initialBytes;
-          const rows = await deps.db.selectCompanyArchivableOldestFirst(companyId, budget);
+          // With no archive action left, one row is enough to tell whether the
+          // company needs the warning below; the loop then archives nothing.
+          const limit = budget > 0 && !failureCapReached() ? budget : 1;
+          const rows = await deps.db.selectCompanyArchivableOldestFirst(companyId, limit);
           if (rows.length === 0) {
             log.warn(
               { companyId, bytes, budgetBytes: deps.config.companyBudgetBytes },

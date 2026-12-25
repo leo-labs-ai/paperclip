@@ -1034,6 +1034,41 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     ]);
   });
 
+  it("still reports a later over-budget company once the item limit is used up", async () => {
+    const { companyId } = await seed();
+    const [later] = await db.insert(companies).values({ name: "co-2", issuePrefix: "LATER" }).returning({ id: companies.id });
+    const [agent] = await db.insert(agents).values({ companyId: later!.id, name: "agent-2" }).returning({ id: agents.id });
+    const addRun = (id: string, finishedAt: Date) => db.insert(heartbeatRuns).values({
+      id, companyId: later!.id, agentId: agent!.id, status: "failed", finishedAt, logStore: "local_file",
+      logRef: `${later!.id}/${agent!.id}/${id}.ndjson`,
+    });
+    await addRun("99999999-9999-9999-9999-999999999991", hoursAgo(2));
+    const warn = vi.fn();
+    const storage = fakeStorage();
+    const sweep = () => archiver({ ...PASSES["over budget"], itemLimit: 1 }, {
+      storage, log: { ...silentLog, warn },
+      files: { computeCompanyHotBytes: async () => new Map([[companyId, 7], [later!.id, 9]]) },
+    }).runSweep();
+
+    expect(await sweep()).toMatchObject({ examined: 1, fairnessArchived: 1 });
+    expect(warn.mock.calls).toEqual([
+      [{ companyId: later!.id, bytes: 9, budgetBytes: 0 }, expect.stringContaining("over its run-log budget")],
+    ]);
+
+    // With a log that may go, the later company only has to wait for its turn: no warning, no archive.
+    await addRun("99999999-9999-9999-9999-999999999992", hoursAgo(48));
+    await db.update(heartbeatRuns).set({ logStore: "local_file" }).where(eq(heartbeatRuns.id, RUN_ID));
+    const { logRef } = await readRun();
+    const localRef = logRef!.replace("/run-logs/", "/").replace(/\.gz$/, "");
+    await db.update(heartbeatRuns).set({ logRef: localRef }).where(eq(heartbeatRuns.id, RUN_ID));
+    await fs.mkdir(path.dirname(path.join(base, localRef)), { recursive: true });
+    await fs.writeFile(path.join(base, localRef), "before\n");
+    warn.mockClear();
+    expect(await sweep()).toMatchObject({ examined: 1, fairnessArchived: 1 });
+    expect(warn).not.toHaveBeenCalled();
+    expect(storage.objects.size).toBe(1);
+  });
+
   // Known limit: an upload that was refused at the switch stays under the run's one
   // object key, and the store never overwrites a key. Such a log stays on the local disk.
   it("keeps the local log when an older upload of a since-grown log holds its key", async () => {
