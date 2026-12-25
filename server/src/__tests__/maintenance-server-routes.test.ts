@@ -52,7 +52,8 @@ async function settleBootRetention(server: Awaited<ReturnType<typeof startMainte
   await server.freeze();
   for (let step = 0; step < 2; step++) {
     await server.advance(30_000);
-    await server.settled();
+    // Startup work can wait for a timer, which never fires while the clock is frozen.
+    await server.settled(500, 0, { maxClockAdvanceMs: 60_000 });
   }
 }
 function receipt(queries: Array<{ protocol: string; sql: string; fingerprint: string }>) {
