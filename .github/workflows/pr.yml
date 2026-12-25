@@ -339,7 +339,11 @@ jobs:
       - name: Build release fixtures for native Runner tests
         if: matrix.group == 'general-server-native-runner'
         working-directory: packages/paperclip-runner
-        run: cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
+        # Suites run in parallel and share one Cargo build lock. Anything left to
+        # compile here makes another suite wait on that lock until it times out.
+        run: |
+          cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
+          cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --example recovery-fixture
 
       - name: Run native Runner server suites
         if: matrix.group == 'general-server-native-runner'
