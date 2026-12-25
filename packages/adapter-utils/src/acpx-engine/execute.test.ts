@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -3014,6 +3015,53 @@ describe("shared ACPX engine runtime behavior", () => {
     const tail = logs.find((entry) => entry.stream === "stderr" && entry.text.includes("ACPX child stderr tail"));
     expect(tail?.text.includes("\0")).toBe(false);
     expect(tail?.text).toContain("fatal: provider crashed");
+  });
+
+  it("keeps live child stderr when the full log cannot be read for its rewrite", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const logPath = path.join(stateDir, "run-stderr", "run-unreadable-1.log");
+    await fs.mkdir(path.dirname(logPath), { recursive: true });
+    await fs.writeFile(logPath, "x".repeat(MAX_CAPTURE_BYTES));
+    let runtimeOptions: (AcpRuntimeOptions & AcpxAgentSpawnHooks) | undefined;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options) => {
+        runtimeOptions = options;
+        return buildRuntime() as never;
+      },
+    });
+    await execute({
+      runId: "run-unreadable-1",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+
+    const writes: string[] = [];
+    const writeSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    const realOpen = fsSync.openSync.bind(fsSync);
+    const openSpy = vi.spyOn(fsSync, "openSync").mockImplementation((file, flags, mode) => {
+      if (file === logPath && flags === "r") throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      return realOpen(file, flags, mode);
+    });
+    let refusedReads = 0;
+    try {
+      runtimeOptions?.onAgentStderr?.("first live line\n");
+      runtimeOptions?.onAgentStderr?.("second live line\n");
+      refusedReads = openSpy.mock.calls.filter(([file]) => file === logPath).length;
+    } finally {
+      openSpy.mockRestore();
+      writeSpy.mockRestore();
+    }
+    expect(refusedReads).toBe(2);
+    expect(writes.join("")).toBe("first live line\nsecond live line\n");
+    expect((await fs.stat(logPath)).size).toBe(MAX_CAPTURE_BYTES);
   });
 
   it("routes reused warm-runtime stderr to the current run log", async () => {

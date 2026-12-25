@@ -226,7 +226,13 @@ function appendChildStderrLog(logPath: string, chunk: string) {
 }
 
 function routeChildStderr(state: ChildStderrState, chunk: string) {
-  if (state.logPath) appendChildStderrLog(state.logPath, chunk);
+  if (state.logPath) {
+    try {
+      appendChildStderrLog(state.logPath, chunk);
+    } catch {
+      // The log file is a diagnostic copy. Losing a chunk of it must not stop the live output below.
+    }
+  }
   const combined = state.pendingLiveLine + chunk;
   const lastNewline = combined.lastIndexOf("\n");
   if (lastNewline < 0) {
