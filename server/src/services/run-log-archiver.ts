@@ -534,6 +534,8 @@ export function createObjectStoreRunLogArchiverStorage(store: ObjectStore): RunL
         contentType: input.contentType,
         contentLength: input.contentLength,
         sha256: input.sha256,
+        // The key is fixed per run, so the next sweep can adopt a kept upload.
+        keepUnverifiedUpload: true,
       });
     },
   };
