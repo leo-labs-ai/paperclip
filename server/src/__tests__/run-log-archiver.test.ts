@@ -968,4 +968,37 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     expect((await readRun()).logStore).toBe("local_file");
     expect(res).toMatchObject({ missing: 0, failed: 1 });
   });
+
+  it("does not touch a raw log that grows while its upload is prepared", async () => {
+    const { logRef } = await seed();
+    const tmp = await fs.mkdtemp(path.join(base, "tmp-"));
+    vi.stubEnv("TMPDIR", tmp);
+    try {
+      const files = createNodeRunLogArchiverFs(base);
+      await archiver(PASSES.age, {
+        files: {
+          async prepareArchiveSource(ref) {
+            const source = await files.prepareArchiveSource(ref);
+            await fs.appendFile(path.join(base, ref), "after the resume\n");
+            await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, RUN_ID));
+            return source;
+          },
+        },
+      }).runSweep();
+      expect(await fs.readdir(path.dirname(path.join(base, logRef)))).toEqual([path.basename(logRef)]);
+      expect(await fs.readFile(path.join(base, logRef), "utf8")).toBe("before\nafter the resume\n");
+      expect(await fs.readdir(tmp)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("does not call a log missing when it cannot be read", async () => {
+    const { companyId } = await seed();
+    // A path below a symlink loop fails with ELOOP, not ENOENT.
+    await fs.symlink("loop", path.join(base, companyId, "loop"));
+    await db.update(heartbeatRuns).set({ logRef: `${companyId}/loop/run.ndjson` }).where(eq(heartbeatRuns.id, RUN_ID));
+    expect(await archiver(PASSES.age).runSweep()).toMatchObject({ missing: 0, failed: 1 });
+    expect((await readRun()).logStore).toBe("local_file");
+  });
 });

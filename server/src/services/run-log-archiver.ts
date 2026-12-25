@@ -101,7 +101,7 @@ export interface RunLogArchiverStorage {
 
 /** Filesystem port over the on-disk run-log tree. */
 export interface RunLogArchiverFs {
-  /** Resolve + ensure-gzipped the local file for a logRef, ready to upload. */
+  /** Resolve the gzipped log for a logRef, ready to upload, without changing the tree. */
   prepareArchiveSource(logRef: string): Promise<RunLogArchiveSource>;
   /** Unlink an uploaded file and prune now-empty agent/company dirs (best-effort). */
   removeArchivedFile(absPath: string): Promise<void>;
@@ -225,15 +225,18 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
       return { outcome: "failed", freed: 0 };
     }
 
+    // Stream the gz straight from disk instead of buffering it in RAM: a
+    // capped run can still be hundreds of MB compressed if incompressible.
+    const body = createReadStream(source.absPath);
+    // A read error after the upload settled must not crash the process.
+    body.on("error", () => undefined);
     try {
-      // Stream the gz straight from disk instead of buffering it in RAM: a
-      // capped run can still be hundreds of MB compressed if incompressible.
       // The durable store performs conditional upload, version/checksum HEAD
       // verification, and metadata commit before this call returns.
       await deps.storage.put({
         companyId: row.companyId,
         objectKey: source.objectKey,
-        body: createReadStream(source.absPath),
+        body,
         contentType: GZIP_CONTENT_TYPE,
         contentLength: source.bytes,
         sha256: source.sha256,
@@ -250,7 +253,7 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
         );
         return { outcome: "failed", freed: 0 };
       }
-      await deps.files.removeArchivedFile(source.absPath);
+      await deps.files.removeArchivedFile(source.canonicalGzPath);
       log.info(
         { runId: row.id, companyId: row.companyId, objectKey: source.objectKey, bytes: source.bytes },
         "run-log archived to cold storage",
@@ -262,6 +265,9 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
         "run-log archive: upload/flip failed; keeping local copy, will retry next sweep",
       );
       return { outcome: "failed", freed: 0 };
+    } finally {
+      body.destroy();
+      await source.cleanup();
     }
   }
 
@@ -512,8 +518,7 @@ export function createNodeRunLogArchiverFs(baseDir: string): RunLogArchiverFs {
 
     async removeArchivedFile(absPath) {
       await fs.unlink(absPath).catch(() => undefined);
-      // If we archived a legacy raw file, the compressed sibling was created in
-      // place — try to drop a stray raw sibling too.
+      // A raw log is uploaded from a temporary copy: drop the raw file itself.
       if (absPath.endsWith(".gz")) {
         await fs.unlink(absPath.slice(0, -".gz".length)).catch(() => undefined);
       }

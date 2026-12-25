@@ -1,4 +1,5 @@
 import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createGzip, createGunzip } from "node:zlib";
@@ -341,70 +342,86 @@ async function sha256File(filePath: string): Promise<string> {
 }
 
 export interface RunLogArchiveSource {
-  /** Absolute path to the gzip file to upload. */
+  /** Absolute path to the gzip file to upload: the stored `.gz`, or a private temporary copy. */
   absPath: string;
+  /** Absolute path of the log's `.gz` in the run-log tree; it need not exist. */
+  canonicalGzPath: string;
   /** Relative path (posix) under the base dir, e.g. `<companyId>/<agentId>/<runId>.ndjson.gz`. */
   relPath: string;
   /** Company-scoped durable key: `<companyId>/run-logs/<agentId>/<runId>.ndjson.gz`. */
   objectKey: string;
-  /** On-disk (compressed) size in bytes. */
+  /** Compressed size in bytes. */
   bytes: number;
   /** SHA-256 of the exact compressed bytes uploaded. */
   sha256: string;
+  /** Remove the temporary copy, if there is one. Call this on every exit. */
+  cleanup(): Promise<void>;
+}
+
+/** Whether a file is there. Only "no such file" means no; any other error is thrown. */
+async function fileExists(absPath: string): Promise<boolean> {
+  try {
+    await fs.stat(absPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw err;
+  }
 }
 
 /**
- * Resolve the local file backing a run-log `logRef` and guarantee it is gzipped,
- * ready for cold-archive upload. Reuses the same drift tolerance as the read
- * path: a raw legacy `.ndjson` is compressed in place (streaming gzip, then the
- * raw file is unlinked) so only a `.ndjson.gz` is ever uploaded. Throws
- * `notFound` when nothing backs the ref on disk.
+ * Resolve the local file backing a run-log `logRef` as a gzip file, ready for
+ * cold-archive upload, with the same drift tolerance as the read path. This never
+ * changes the run-log tree: a raw `.ndjson` is compressed to a private temporary
+ * file, because a resumed run may be appending to it. Throws `notFound` when
+ * nothing backs the ref on disk.
  */
 export async function prepareRunLogArchiveSource(
   basePath: string,
   logRef: string,
 ): Promise<RunLogArchiveSource> {
   const direct = resolveWithin(basePath, logRef);
-  const directStat = await fs.stat(direct).catch(() => null);
-
-  let gzAbs: string;
-  if (directStat && logRef.endsWith(".gz")) {
-    gzAbs = direct;
-  } else if (directStat) {
-    // Raw `.ndjson` on disk under the exact ref: compress it, then drop the raw.
-    gzAbs = `${direct}.gz`;
-    await gzipFileToGz(direct, gzAbs);
-    await fs.unlink(direct).catch(() => undefined);
-  } else if (logRef.endsWith(".ndjson")) {
-    // Ref points at raw, but only the `.gz` exists (compress crash-window / legacy row).
-    const gzCandidate = resolveWithin(basePath, `${logRef}.gz`);
-    if (!(await fs.stat(gzCandidate).catch(() => null))) throw notFound("Run log not found");
-    gzAbs = gzCandidate;
-  } else if (logRef.endsWith(".ndjson.gz")) {
-    // Ref points at gz, but only the raw exists (gzip-failure fallback): compress it now.
-    const rawCandidate = resolveWithin(basePath, logRef.slice(0, -".gz".length));
-    if (!(await fs.stat(rawCandidate).catch(() => null))) throw notFound("Run log not found");
-    gzAbs = direct;
-    await gzipFileToGz(rawCandidate, gzAbs);
-    await fs.unlink(rawCandidate).catch(() => undefined);
-  } else {
-    throw notFound("Run log not found");
+  const isGz = logRef.endsWith(".gz");
+  const canonicalGzPath = isGz ? direct : `${direct}.gz`;
+  // The exact ref first, then its raw or compressed sibling.
+  let found = direct;
+  if (!(await fileExists(direct))) {
+    if (!logRef.endsWith(".ndjson") && !logRef.endsWith(".ndjson.gz")) throw notFound("Run log not found");
+    found = resolveWithin(basePath, isGz ? logRef.slice(0, -".gz".length) : `${logRef}.gz`);
+    if (!(await fileExists(found))) throw notFound("Run log not found");
   }
 
-  const stat = await fs.stat(gzAbs).catch(() => null);
-  if (!stat) throw notFound("Run log not found");
-  const relPath = toPosixKey(path.relative(basePath, gzAbs));
+  const relPath = toPosixKey(path.relative(basePath, canonicalGzPath));
   const [companyId, ...companyRelativePath] = relPath.split("/");
   if (!companyId || companyRelativePath.length === 0) {
     throw new Error("Invalid company-scoped run-log path");
   }
-  return {
-    absPath: gzAbs,
-    relPath,
-    objectKey: `${companyId}/${RUN_LOG_OBJECT_NAMESPACE}/${companyRelativePath.join("/")}`,
-    bytes: stat.size,
-    sha256: await sha256File(gzAbs),
+
+  let tmpDir: string | null = null;
+  const cleanup = async () => {
+    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   };
+  try {
+    let absPath = found;
+    if (found !== canonicalGzPath) {
+      tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-run-log-archive-"));
+      absPath = path.join(tmpDir, path.basename(canonicalGzPath));
+      await gzipFileToGz(found, absPath);
+    }
+    return {
+      absPath,
+      canonicalGzPath,
+      relPath,
+      objectKey: `${companyId}/${RUN_LOG_OBJECT_NAMESPACE}/${companyRelativePath.join("/")}`,
+      bytes: (await fs.stat(absPath)).size,
+      sha256: await sha256File(absPath),
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }
 
 export function createDurableRunLogStore(options: DurableRunLogStoreOptions): RunLogStore {
