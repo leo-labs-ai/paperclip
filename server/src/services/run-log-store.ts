@@ -1,5 +1,4 @@
 import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createGzip, createGunzip } from "node:zlib";
@@ -293,9 +292,8 @@ async function readGunzipBytes(source: Readable, offset: number, limitBytes: num
 
 /**
  * Stream-gzip `srcAbs` → `destAbs` crash-safely (tmp → rename). Does NOT unlink
- * the source; callers decide when the raw file is safe to remove. Shared by
- * finalize (compress-on-complete) and the archiver (gzip legacy raw logs before
- * upload).
+ * the source; callers decide when the raw file is safe to remove. Used by
+ * finalize (compress-on-complete).
  */
 export async function gzipFileToGz(srcAbs: string, destAbs: string): Promise<void> {
   const tmpAbs = `${destAbs}.${randomUUID()}.tmp`;
@@ -341,8 +339,41 @@ async function sha256File(filePath: string): Promise<string> {
   });
 }
 
+/**
+ * Where a raw run log is compressed for its upload: beside the log, under one name
+ * per run. A copy that an interrupted try left behind is overwritten by the next
+ * try and removed together with the log. No reader ever looks at this name.
+ */
+export function runLogArchiveStagingPath(localLogPath: string): string {
+  return `${localLogPath.replace(/\.ndjson(?:\.gz)?$/, "")}.ndjson.archive.tmp`;
+}
+
+/** Compress `srcAbs` to `destAbs`, replacing it; size and hash are those of the bytes written. */
+async function gzipForArchive(srcAbs: string, destAbs: string): Promise<{ bytes: number; sha256: string }> {
+  const [{ size }, disk] = await Promise.all([fs.stat(srcAbs), fs.statfs(path.dirname(destAbs))]);
+  // Running logs share this volume: do not start what could fill it.
+  if (disk.bavail * disk.bsize < size) {
+    throw Object.assign(new Error("No room to compress the run log"), { code: "ENOSPC" });
+  }
+  const hash = createHash("sha256");
+  let bytes = 0;
+  await pipeline(
+    createReadStream(srcAbs),
+    createGzip(),
+    async function* (chunks: AsyncIterable<Buffer>) {
+      for await (const chunk of chunks) {
+        hash.update(chunk);
+        bytes += chunk.length;
+        yield chunk;
+      }
+    },
+    createWriteStream(destAbs, { mode: 0o600 }),
+  );
+  return { bytes, sha256: hash.digest("hex") };
+}
+
 export interface RunLogArchiveSource {
-  /** Absolute path to the gzip file to upload: the stored `.gz`, or a private temporary copy. */
+  /** Absolute path to the gzip file to upload: the stored `.gz`, or the staged copy of a raw log. */
   absPath: string;
   /** Absolute path of the log's `.gz` in the run-log tree; it need not exist. */
   canonicalGzPath: string;
@@ -354,7 +385,7 @@ export interface RunLogArchiveSource {
   bytes: number;
   /** SHA-256 of the exact compressed bytes uploaded. */
   sha256: string;
-  /** Remove the temporary copy, if there is one. Call this on every exit. */
+  /** Remove the staged copy, if there is one. Call this on every exit. */
   cleanup(): Promise<void>;
 }
 
@@ -373,9 +404,9 @@ async function fileExists(absPath: string): Promise<boolean> {
 /**
  * Resolve the local file backing a run-log `logRef` as a gzip file, ready for
  * cold-archive upload, with the same drift tolerance as the read path. This never
- * changes the run-log tree: a raw `.ndjson` is compressed to a private temporary
- * file, because a resumed run may be appending to it. Throws `notFound` when
- * nothing backs the ref on disk.
+ * changes the log itself: a raw `.ndjson` is compressed to a staged copy beside it,
+ * because a resumed run may be appending to it. Throws `notFound` when nothing backs
+ * the ref on disk, and an `ENOSPC` error when the volume has no room for the copy.
  */
 export async function prepareRunLogArchiveSource(
   basePath: string,
@@ -398,24 +429,20 @@ export async function prepareRunLogArchiveSource(
     throw new Error("Invalid company-scoped run-log path");
   }
 
-  let tmpDir: string | null = null;
+  const staged = found === canonicalGzPath ? null : runLogArchiveStagingPath(direct);
   const cleanup = async () => {
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    if (staged) await fs.rm(staged, { force: true }).catch(() => undefined);
   };
   try {
-    let absPath = found;
-    if (found !== canonicalGzPath) {
-      tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-run-log-archive-"));
-      absPath = path.join(tmpDir, path.basename(canonicalGzPath));
-      await gzipFileToGz(found, absPath);
-    }
+    const content = staged
+      ? await gzipForArchive(found, staged)
+      : { bytes: (await fs.stat(found)).size, sha256: await sha256File(found) };
     return {
-      absPath,
+      absPath: staged ?? found,
       canonicalGzPath,
       relPath,
       objectKey: `${companyId}/${RUN_LOG_OBJECT_NAMESPACE}/${companyRelativePath.join("/")}`,
-      bytes: (await fs.stat(absPath)).size,
-      sha256: await sha256File(absPath),
+      ...content,
       cleanup,
     };
   } catch (err) {
@@ -853,6 +880,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       await retireInflightMirror(handle.logRef);
       await fs.rm(resolveWithin(basePath, handle.logRef), { force: true });
       await fs.rm(resolveWithin(basePath, `${handle.logRef}.gz`), { force: true });
+      await fs.rm(runLogArchiveStagingPath(resolveWithin(basePath, handle.logRef)), { force: true });
       if (s3) await s3.provider.deleteObject({ objectKey: s3Key(handle.logRef), signal, allVersions: true });
       // The archiver may have uploaded a copy and then refused to switch the run to it.
       await s3Reader?.deleteObject?.({ objectKey: runLogArchiveKey(handle.logRef), signal });

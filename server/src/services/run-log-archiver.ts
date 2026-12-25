@@ -10,6 +10,7 @@ import {
   prepareRunLogArchiveSource,
   removeRunLogArchiveObject,
   resolveRunLogBasePath,
+  runLogArchiveStagingPath,
   type RunLogArchiveSource,
 } from "./run-log-store.js";
 import {
@@ -106,7 +107,7 @@ export interface RunLogArchiverStorage {
 
 /** Filesystem port over the on-disk run-log tree. */
 export interface RunLogArchiverFs {
-  /** Resolve the gzipped log for a logRef, ready to upload, without changing the tree. */
+  /** Resolve the gzipped log for a logRef, ready to upload, without changing the log itself. */
   prepareArchiveSource(logRef: string): Promise<RunLogArchiveSource>;
   /** Unlink an uploaded file and prune now-empty agent/company dirs (best-effort). */
   removeArchivedFile(absPath: string): Promise<void>;
@@ -214,11 +215,14 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
    *  - `archived`: uploaded + verified + row flipped to s3 (`freed` = bytes)
    *  - `missing`:  hot file definitively gone → row marked `missing` so it
    *                leaves the candidate pool; does NOT count as a failure
+   *  - `no_room`:  the volume cannot hold the compressed copy → row stays
+   *                `local_file`; does NOT count as a failure, because the logs that
+   *                are already compressed can still go and make room
    *  - `failed`:   transient problem → row stays `local_file`, retried next sweep
    */
   async function archiveOne(
     row: HeartbeatRunLogRow,
-  ): Promise<{ outcome: "archived" | "missing" | "failed"; freed: number }> {
+  ): Promise<{ outcome: "archived" | "missing" | "no_room" | "failed"; freed: number }> {
     if (!row.logRef) {
       // A local_file row with no ref can never resolve — mark it missing so it
       // cannot stall the sweep. (Selection filters these out, but be safe.)
@@ -238,6 +242,13 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
             : "run-log archive: hot file gone but mark failed; will retry next sweep",
         );
         return { outcome: marked ? "missing" : "failed", freed: 0 };
+      }
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOSPC") {
+        log.warn(
+          { runId: row.id, logRef: row.logRef },
+          "run-log archive: no room on the volume to compress this log; skipping the run in this sweep",
+        );
+        return { outcome: "no_room", freed: 0 };
       }
       log.warn(
         { err, runId: row.id, logRef: row.logRef },
@@ -330,6 +341,8 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
       // failures are bounded separately by MAX_ARCHIVE_FAILURES_PER_SWEEP.
       let budget = deps.config.itemLimit;
       const failureCapReached = () => result.failed >= MAX_ARCHIVE_FAILURES_PER_SWEEP;
+      // Runs without room for their compressed copy: the age pass does not try them again.
+      const noRoom = new Set<string>();
 
       // ---- Fairness pass: over-budget companies first, ignoring hot retention. ----
       try {
@@ -358,6 +371,8 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
               result.fairnessArchived += 1;
             } else if (r.outcome === "missing") {
               result.missing += 1;
+            } else if (r.outcome === "no_room") {
+              noRoom.add(row.id);
             } else {
               result.failed += 1;
             }
@@ -374,6 +389,7 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
           const rows = await deps.db.selectAgeArchivable(cutoff, budget);
           for (const row of rows) {
             if (budget <= 0 || failureCapReached()) break;
+            if (noRoom.has(row.id)) continue;
             result.examined += 1;
             const r = await archiveOne(row);
             if (r.outcome === "archived") {
@@ -381,7 +397,7 @@ export function createRunLogArchiver(deps: RunLogArchiverDeps): RunLogArchiver {
               result.ageArchived += 1;
             } else if (r.outcome === "missing") {
               result.missing += 1;
-            } else {
+            } else if (r.outcome !== "no_room") {
               result.failed += 1;
             }
           }
@@ -552,9 +568,10 @@ export function createNodeRunLogArchiverFs(baseDir: string): RunLogArchiverFs {
 
     async removeArchivedFile(absPath) {
       await fs.unlink(absPath).catch(() => undefined);
-      // A raw log is uploaded from a temporary copy: drop the raw file itself.
+      // A raw log is uploaded from a staged copy: drop the raw file and that copy too.
       if (absPath.endsWith(".gz")) {
         await fs.unlink(absPath.slice(0, -".gz".length)).catch(() => undefined);
+        await fs.unlink(runLogArchiveStagingPath(absPath)).catch(() => undefined);
       }
       await pruneEmptyParents(absPath);
     },

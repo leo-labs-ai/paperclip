@@ -18,6 +18,7 @@ import {
   type RunLogArchiverDb,
   type RunLogArchiverStorage,
 } from "../services/run-log-archiver.ts";
+import { composeRunLogStore, createDurableRunLogStore } from "../services/run-log-store.ts";
 import { loadConfig } from "../config.ts";
 import { getRunLogArchiveStorageProvider, getStorageProvider } from "../storage/index.ts";
 import { createDrizzleDurableObjectMetadataStore, createObjectStore } from "../storage/object-store.ts";
@@ -248,7 +249,7 @@ describe("run-log-archiver archive flow", () => {
 describe("run-log-archiver object store adapter", () => {
   it("asks the store to keep an upload it could not verify or commit", async () => {
     const put = vi.fn(async () => ({}) as never);
-    const storage = createObjectStoreRunLogArchiverStorage({ put } as never);
+    const storage = createObjectStoreRunLogArchiverStorage({ put } as never, async () => undefined);
     await storage.put({
       companyId: "company-1",
       objectKey: "company-1/run-logs/agent-1/run-1.ndjson.gz",
@@ -852,6 +853,9 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     });
   }
 
+  /** The one name a raw log is compressed under, beside the log. */
+  const STAGED = `${RUN_ID}.ndjson.archive.tmp`;
+
   /** Storage that runs `during` once the first upload is stored, before the archiver goes on. */
   function interruptedStorage(during: () => Promise<unknown>): FakeStorage {
     const storage = fakeStorage();
@@ -987,28 +991,78 @@ describeEmbeddedPostgres("run-log-archiver rule (real Postgres)", () => {
     expect(res).toMatchObject({ missing: 0, failed: 1 });
   });
 
-  it("does not touch a raw log that grows while its upload is prepared", async () => {
+  it("compresses a raw log beside it under one fixed name and leaves the growing log alone", async () => {
     const { logRef } = await seed();
+    const rawPath = path.join(base, logRef);
     const tmp = await fs.mkdtemp(path.join(base, "tmp-"));
     vi.stubEnv("TMPDIR", tmp);
     try {
       const files = createNodeRunLogArchiverFs(base);
+      let during: string[] = [];
       await archiver(PASSES.age, {
         files: {
           async prepareArchiveSource(ref) {
             const source = await files.prepareArchiveSource(ref);
-            await fs.appendFile(path.join(base, ref), "after the resume\n");
+            during = await fs.readdir(path.dirname(rawPath));
+            await fs.appendFile(rawPath, "after the resume\n");
             await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, RUN_ID));
             return source;
           },
         },
       }).runSweep();
-      expect(await fs.readdir(path.dirname(path.join(base, logRef)))).toEqual([path.basename(logRef)]);
-      expect(await fs.readFile(path.join(base, logRef), "utf8")).toBe("before\nafter the resume\n");
+      expect(during.sort()).toEqual([path.basename(logRef), STAGED]);
+      expect(await fs.readdir(path.dirname(rawPath))).toEqual([path.basename(logRef)]);
+      expect(await fs.readFile(rawPath, "utf8")).toBe("before\nafter the resume\n");
       expect(await fs.readdir(tmp)).toEqual([]);
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("overwrites what an interrupted archive try left behind", async () => {
+    const { logRef } = await seed();
+    const dir = path.dirname(path.join(base, logRef));
+    await fs.writeFile(path.join(dir, STAGED), "half of an older and much longer compressed file".repeat(10));
+    const storage = fakeStorage();
+    expect(await archiver(PASSES.age, { storage }).runSweep()).toMatchObject({ ageArchived: 1, failed: 0 });
+    expect([...storage.objects.values()].map((bytes) => gunzipSync(bytes).toString("utf8"))).toEqual(["before\n"]);
+    // Nothing is left, so the folders went too.
+    expect(await fs.readdir(base)).toEqual([]);
+  });
+
+  it("deletes what an interrupted archive try left behind together with the log", async () => {
+    const { logRef } = await seed();
+    // A worker that stops here never calls the cleanup.
+    await createNodeRunLogArchiverFs(base).prepareArchiveSource(logRef);
+    const dir = path.dirname(path.join(base, logRef));
+    expect((await fs.readdir(dir)).sort()).toEqual([path.basename(logRef), STAGED]);
+
+    const logs = composeRunLogStore(createDurableRunLogStore({ basePath: base }), null);
+    await logs.remove!({ store: "local_file", logRef });
+    expect(await fs.readdir(dir)).toEqual([]);
+  });
+
+  it.each(["before", "while"])("skips a run with one line when the volume is full %s its log is compressed", async (moment) => {
+    const { logRef } = await seed();
+    const warn = vi.fn();
+    const storage = fakeStorage();
+    const statfs = vi.spyOn(fs, "statfs").mockResolvedValue({ bavail: moment === "before" ? 0 : 1000, bsize: 1 } as never);
+    try {
+      // Both passes select this run.
+      const res = await archiver({ ...PASSES["over budget"], hotRetentionDays: 0 }, {
+        storage, log: { ...silentLog, warn },
+        ...(moment === "while" ? { files: {
+          async prepareArchiveSource() { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }); },
+        } } : {}),
+      }).runSweep();
+      expect(res).toMatchObject({ ageArchived: 0, fairnessArchived: 0, missing: 0, failed: 0 });
+    } finally {
+      statfs.mockRestore();
+    }
+    expect(warn.mock.calls).toEqual([[{ runId: RUN_ID, logRef }, expect.stringContaining("no room")]]);
+    expect(await fs.readdir(path.dirname(path.join(base, logRef)))).toEqual([path.basename(logRef)]);
+    expect((await readRun()).logStore).toBe("local_file");
+    expect(storage.objects.size).toBe(0);
   });
 
   it("does not call a log missing when it cannot be read", async () => {
