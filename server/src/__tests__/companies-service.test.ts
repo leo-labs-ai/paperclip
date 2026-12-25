@@ -1,7 +1,7 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   applyPendingMigrations,
   activityLog,
@@ -156,6 +156,30 @@ describeEmbeddedPostgres("companyService", () => {
     expect(remaining.sort()).toEqual([issueAsset.id, caseAsset.id, lastLogo.id].sort());
     expect(await db.select().from(issueAttachments)).toHaveLength(1);
     expect(await db.select().from(caseAttachments)).toHaveLength(1);
+  });
+
+  it("keeps an attachment that commits while the logo change waits for its asset", async () => {
+    const [company] = await db.insert(companies).values({ name: "Logo race", issuePrefix: "LGR" }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Publish a draft image" }).returning();
+    const [logo] = await db.insert(assets).values({ companyId: company.id, provider: "local_disk",
+      objectKey: `${company.id}/assets/issues/drafts/logo.png`, contentType: "image/png", byteSize: 1, sha256: "logo" }).returning();
+    await companyService(db).update(company.id, { logoAssetId: logo.id });
+
+    let changing!: ReturnType<ReturnType<typeof companyService>["update"]>;
+    await db.transaction(async (tx) => {
+      const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      await tx.insert(issueAttachments).values({ companyId: company.id, issueId: issue.id, assetId: logo.id });
+      changing = companyService(db).update(company.id, { logoAssetId: null });
+      await vi.waitFor(async () => {
+        const [{ waiting }] = await db.execute<{ waiting: boolean }>(sql`select exists(select 1 from pg_stat_activity
+          where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))) as waiting`);
+        expect(waiting).toBe(true);
+      }, { timeout: 20_000, interval: 20 });
+    });
+
+    expect(await changing).toMatchObject({ logoAssetId: null });
+    expect(await db.select({ id: assets.id }).from(assets)).toEqual([{ id: logo.id }]);
+    expect(await db.select().from(issueAttachments)).toHaveLength(1);
   });
 
   it("does not auto-provision bundled built-in agents for a freshly created company", async () => {

@@ -427,6 +427,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
         if (logoAssetId !== undefined && existing.logoAssetId && existing.logoAssetId !== logoAssetId) {
           // Attachments cascade with their asset, so keep one that is still attached.
+          // Lock first, in its own statement: the delete then sees an attachment committed while this waited.
+          await tx.select({ id: assets.id }).from(assets).where(eq(assets.id, existing.logoAssetId)).for("update");
           await tx.delete(assets).where(and(
             eq(assets.id, existing.logoAssetId),
             notExists(tx.select().from(issueAttachments).where(eq(issueAttachments.assetId, assets.id))),
