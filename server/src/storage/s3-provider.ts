@@ -42,6 +42,15 @@ function buildKey(prefix: string, objectKey: string): string {
   return `${prefix}/${objectKey}`;
 }
 
+/**
+ * R2 has no object versions. It can still return a version id for an upload,
+ * then answers 501 to any request that names one.
+ */
+function isCloudflareR2(endpoint: string | undefined): boolean {
+  if (!endpoint) return false;
+  return new URL(endpoint).hostname.replace(/\.$/, "").endsWith(".r2.cloudflarestorage.com");
+}
+
 async function toReadableStream(body: unknown): Promise<Readable> {
   if (!body) throw notFound("Object not found");
   if (body instanceof Readable) return body;
@@ -135,6 +144,9 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   if (!region) throw unprocessable("S3 storage region is required");
 
   const prefix = normalizePrefix(config.prefix);
+  const supportsVersions = !isCloudflareR2(config.endpoint);
+  // Applied both ways: callers store returned versions, and older rows may already hold one.
+  const usableVersion = (versionId: string | undefined) => supportsVersions ? versionId : undefined;
   const client = new S3Client({
     region,
     endpoint: config.endpoint,
@@ -289,7 +301,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         const output = Buffer.isBuffer(input.body) ? await sendThroughStorageOutage(send, input.signal) : await send();
         return {
           etag: output.ETag,
-          version: output.VersionId,
+          version: usableVersion(output.VersionId),
           checksumSha256: output.ChecksumSHA256 ?? input.checksumSha256,
         };
       } catch (err) {
@@ -307,7 +319,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           new GetObjectCommand({
             Bucket: bucket,
             Key: key,
-            VersionId: input.version,
+            VersionId: usableVersion(input.version),
             Range: input.range ? `bytes=${input.range.start}-${input.range.end}` : undefined,
           }),
           { abortSignal: input.signal },
@@ -319,7 +331,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         const end = input.range?.end ?? (typeof output.ContentLength === "number" ? output.ContentLength - 1 : undefined);
         const reopen = async (offset: number, resumeSignal: AbortSignal) => {
           const resumed = await withS3FailureDiagnostics("get_object", () => client.send(new GetObjectCommand({
-            Bucket: bucket, Key: key, VersionId: input.version, IfMatch: etag,
+            Bucket: bucket, Key: key, VersionId: usableVersion(input.version), IfMatch: etag,
             Range: `bytes=${start + offset}-${end ?? ""}`,
           }), { abortSignal: resumeSignal }), resumeSignal);
           return observeBodyFailures(await toReadableStream(resumed.Body), resumed);
@@ -333,7 +345,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentType: output.ContentType,
           contentLength: output.ContentLength,
           etag: output.ETag,
-          version: output.VersionId,
+          version: usableVersion(output.VersionId),
           checksumSha256: output.ChecksumSHA256,
           lastModified: toDate(output.LastModified),
         };
@@ -351,7 +363,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           new HeadObjectCommand({
             Bucket: bucket,
             Key: key,
-            VersionId: input.version,
+            VersionId: usableVersion(input.version),
             ChecksumMode: "ENABLED",
           }),
           { abortSignal: input.signal },
@@ -362,7 +374,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentType: output.ContentType,
           contentLength: output.ContentLength,
           etag: output.ETag,
-          version: output.VersionId,
+          version: usableVersion(output.VersionId),
           checksumSha256: output.ChecksumSHA256,
           lastModified: toDate(output.LastModified),
         };
@@ -375,7 +387,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
 
     async deleteObject(input): Promise<void> {
       const key = buildKey(prefix, input.objectKey);
-      if (input.allVersions) {
+      if (input.allVersions && supportsVersions) {
         await sendThroughStorageOutage(() => withS3FailureDiagnostics("delete_object", async () => {
           // Finish listing before deleting: removing a cursor version must not skip later pages.
           const versions = await listExactVersions(key, input.signal);
@@ -392,7 +404,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         new DeleteObjectCommand({
           Bucket: bucket,
           Key: key,
-          VersionId: input.version,
+          VersionId: usableVersion(input.version),
         }),
         { abortSignal: input.signal },
       ), input.signal), input.signal);

@@ -7,6 +7,7 @@ import {
   type DurableObjectKind,
   type DurableObjectStatus,
 } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import type { StorageProvider } from "./types.js";
 
 export type { DurableObjectKind, DurableObjectStatus };
@@ -97,7 +98,22 @@ export interface ObjectStore {
 export function createObjectStore(deps: {
   provider: StorageProvider;
   metadata: DurableObjectMetadataStore;
+  log?: Pick<typeof logger, "warn">;
 }): ObjectStore {
+  const log = deps.log ?? logger;
+  const warnKept = (err: unknown, input: ObjectStorePutInput) =>
+    log.warn(
+      {
+        err,
+        companyId: input.companyId,
+        kind: input.kind,
+        backendId: deps.provider.backendId,
+        objectKey: input.objectKey,
+        bytes: input.contentLength,
+      },
+      "durable object uploaded but not committed; kept, and may have no metadata row until the next put",
+    );
+
   return {
     shared: deps.provider.shared,
 
@@ -180,40 +196,43 @@ export function createObjectStore(deps: {
         });
       }
 
-      let head;
-      try {
-        head = await deps.provider.headObject({
-          objectKey: input.objectKey,
-          version: upload.version,
-          signal: input.signal,
-        });
-        if (!head.exists || head.contentLength !== input.contentLength) {
-          throw new Error("Durable object verification failed: length mismatch");
-        }
-        if (head.checksumSha256 && head.checksumSha256 !== checksumSha256) {
-          throw new Error("Durable object verification failed: checksum mismatch");
-        }
-
-        return await deps.metadata.commit({
-          companyId: input.companyId,
-          kind: input.kind,
-          provider: deps.provider.id,
-          backendId: deps.provider.backendId,
-          objectKey: input.objectKey,
-          contentType: input.contentType,
-          byteSize: input.contentLength,
-          sha256: input.sha256,
-          version: head.version ?? upload.version ?? null,
-          etag: head.etag ?? upload.etag ?? null,
-          verifiedAt: new Date(),
-        });
-      } catch (error) {
+      // Another writer may already have adopted this object, so it is removed only when
+      // it is provably wrong. If the check or the commit fails, the next put adopts it.
+      const head = await deps.provider.headObject({
+        objectKey: input.objectKey,
+        version: upload.version,
+        signal: input.signal,
+      }).catch((err: unknown) => {
+        warnKept(err, input);
+        throw err;
+      });
+      const mismatch = !head.exists || head.contentLength !== input.contentLength
+        ? "length"
+        : head.checksumSha256 && head.checksumSha256 !== checksumSha256 ? "checksum" : null;
+      if (mismatch) {
         await deps.provider.deleteObject({
           objectKey: input.objectKey,
-          version: head?.version ?? upload.version,
+          version: head.version ?? upload.version,
         }).catch(() => undefined);
-        throw error;
+        throw new Error(`Durable object verification failed: ${mismatch} mismatch`);
       }
+
+      return await deps.metadata.commit({
+        companyId: input.companyId,
+        kind: input.kind,
+        provider: deps.provider.id,
+        backendId: deps.provider.backendId,
+        objectKey: input.objectKey,
+        contentType: input.contentType,
+        byteSize: input.contentLength,
+        sha256: input.sha256,
+        version: head.version ?? upload.version ?? null,
+        etag: head.etag ?? upload.etag ?? null,
+        verifiedAt: new Date(),
+      }).catch((err: unknown) => {
+        warnKept(err, input);
+        throw err;
+      });
     },
 
     async find(objectKey: string): Promise<DurableObjectMetadata | null> {

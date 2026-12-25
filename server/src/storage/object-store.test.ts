@@ -312,12 +312,14 @@ describe("durable object store", () => {
     await expect(corruptRetry.put(input)).rejects.toThrow("retry verification failed");
   });
 
-  it("cleans up an uploaded object when metadata commit fails", async () => {
+  it("keeps an uploaded object when metadata commit fails, so the next put adopts it", async () => {
     const deleteObject = vi.fn(async () => {});
-    const { provider } = fixture({ deleteObject });
+    const { provider, objects } = fixture({ deleteObject });
     const body = Buffer.from("shared bytes");
+    const warn = vi.fn();
     const failing = createObjectStore({
       provider,
+      log: { warn },
       metadata: {
         commit: async () => { throw new Error("database unavailable"); },
         find: async () => null,
@@ -327,15 +329,52 @@ describe("durable object store", () => {
     });
 
     await expect(failing.put({
-      companyId: null,
-      kind: "database_backup",
-      objectKey: "system/backups/backup-1.sql.gz",
+      companyId: "company-1",
+      kind: "run_log",
+      objectKey: "company-1/run-logs/run-1.ndjson.gz",
       contentType: "application/gzip",
       body,
       contentLength: body.length,
       sha256: sha256(body),
     })).rejects.toThrow("database unavailable");
-    expect(deleteObject).toHaveBeenCalledWith({ objectKey: "system/backups/backup-1.sql.gz", version: "v1" });
+    expect(deleteObject).not.toHaveBeenCalled();
+    expect(objects.get("company-1/run-logs/run-1.ndjson.gz")).toEqual(body);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ objectKey: "company-1/run-logs/run-1.ndjson.gz", bytes: body.length }),
+      expect.stringContaining("not committed; kept"),
+    );
+  });
+
+  it("does not remove an object that another writer adopted during the upload check", async () => {
+    const body = Buffer.from("shared bytes");
+    const input = {
+      companyId: "company-1",
+      kind: "run_log" as const,
+      objectKey: "company-1/run-logs/run-1.ndjson.gz",
+      contentType: "application/gzip",
+      body,
+      contentLength: body.length,
+      sha256: sha256(body),
+    };
+    const first = fixture();
+    const commit = vi.fn(first.metadata.commit)
+      .mockRejectedValueOnce(new Error("duplicate key value violates unique constraint"));
+    const other = createObjectStore({ provider: first.provider, metadata: first.metadata });
+    const slow = createObjectStore({
+      provider: {
+        ...first.provider,
+        async headObject(request) {
+          await other.put(input);
+          return first.provider.headObject(request);
+        },
+      },
+      metadata: { ...first.metadata, commit },
+    });
+
+    await expect(slow.put(input)).rejects.toThrow("unique constraint");
+    expect(first.rows).toHaveLength(1);
+    expect(first.objects.get(input.objectKey)).toEqual(body);
   });
 
   it("deletes the committed version before tombstoning its metadata", async () => {
