@@ -21,7 +21,7 @@ image that this Dockerfile can extend directly.
 ## Harness versions
 
 The November 19, 2026 refresh pins Codex 0.170.0 and Claude Agent SDK
-0.3.328 (Claude Code 2.1.328) in the shared provider pack; OpenCode stays at
+0.3.358 (Claude Code 2.1.358) in the shared provider pack; OpenCode stays at
 1.18.34. Claude Code 2.1.280 is the minimum for
 [Opus 5.5](https://code.claude.com/docs/en/model-config), 2.1.284 for Sonnet 5.5,
 and 2.1.321 for Fable 5.2, so the pinned runtime supports all three and Fable 5.1.
