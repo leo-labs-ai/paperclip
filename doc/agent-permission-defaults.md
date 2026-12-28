@@ -121,9 +121,13 @@ active. Writes to the run's own source issue are not counted.
 An external integration has no heartbeat run. A board user can create an API key
 for it with the scope `{ "kind": "standard", "runlessIssueWrites": true }`
 (`paperclipai token agent create --runless-issue-writes`). That key may comment on
-and update issues without a run, at most 60 times an hour in total. Each attempt is
-recorded with the agent, the key and the responsible user. All other access checks
-still apply, and resolving an issue-thread interaction still requires a run.
+and update issues without a run, at most 60 times an hour. Each attempt is
+recorded with the agent, the key and the responsible user. A request that names one
+of the agent's own runs follows the per-run rules above instead. All other access
+checks still apply. These still require a run: resolving an issue-thread
+interaction, closing an issue while that would expire a pending interaction,
+making a review decision, changing the execution policy, and attaching files to a
+comment.
 
 Assignee self-comments do not
 wake the assignee, and a non-assignee comment cannot mint a mention grant.

@@ -5962,6 +5962,25 @@ export function issueRoutes(
     return decision.allowed;
   }
 
+  /** Only an API key with `runlessIssueWrites` gets past the write guard like this. */
+  function isRunlessAgent(req: Request) {
+    return req.actor.type === "agent" && !req.actor.runId;
+  }
+
+  // Agent attachments bind to a run. Call this before any side effect: the
+  // comment service refuses them too, but only after a reopen or a run stop.
+  function assertRunForAgentAttachments(req: Request) {
+    if (isRunlessAgent(req) && req.body.attachmentIds?.length) {
+      throw unprocessable("Agent comment attachments require the current registered run");
+    }
+  }
+
+  function assertRunForReviewDecision(req: Request) {
+    if (isRunlessAgent(req)) {
+      throw forbidden("Agent review decisions require a heartbeat run", { code: "review_decision_run_required" });
+    }
+  }
+
   function requireAgentRunId(req: Request, res: Response) {
     if (req.actor.type !== "agent") return null;
     const runId = req.actor.runId?.trim();
@@ -15067,6 +15086,11 @@ export function issueRoutes(
       if (watchdogRecovery && closedExecutionWorkspace) {
         throw conflict("Watchdog recovery cannot reopen an execution workspace; use the ordinary resume flow.");
       }
+      assertRunForAgentAttachments(req);
+      // Removing the policy would drop a pending review, then let the issue close.
+      if (isRunlessAgent(req) && req.body.executionPolicy !== undefined) {
+        throw forbidden("Agent execution policy changes require a heartbeat run", { code: "execution_policy_run_required" });
+      }
       const isAgentWorkUpdate =
         req.actor.type === "agent" &&
         (Object.keys(updateFields).length > 0 ||
@@ -15227,6 +15251,7 @@ export function issueRoutes(
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
       });
+      if (transition.decision) assertRunForReviewDecision(req);
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
         const nextExecutionState = transition.patch.executionState;
@@ -15272,6 +15297,16 @@ export function issueRoutes(
 
       const nextStatus = updateFields.status ?? existing.status;
       if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus))) return;
+      // Closing expires pending interactions, which resolves them. That needs a run.
+      if (
+        isRunlessAgent(req) &&
+        !["done", "cancelled"].includes(existing.status) &&
+        (await issueThreadInteractionsSvc.hasPendingInteractionsExpiredByClose({ ...existing, status: nextStatus }))
+      ) {
+        throw conflict("Closing this issue would expire a pending interaction. Resolve it first, or close the issue from a heartbeat run.", {
+          code: "pending_interaction_run_required",
+        });
+      }
       if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
         throw unprocessable("unblockDescriptor requires blocked status");
       }
@@ -19745,11 +19780,7 @@ export function issueRoutes(
         !(await assertAgentMayLeaveBlocked(req, res, issue, "todo"))
       )
         return;
-      // Agent attachments bind to a run. Refuse here, before a resume comment
-      // can reopen the issue and then fail to save.
-      if (req.actor.type === "agent" && !req.actor.runId && req.body.attachmentIds?.length) {
-        throw unprocessable("Agent comment attachments require the current registered run");
-      }
+      assertRunForAgentAttachments(req);
       if (
         !(await assertCrossIssueInfluenceWithinRunCap(
           req,
@@ -19934,6 +19965,7 @@ export function issueRoutes(
       let comment: Awaited<ReturnType<typeof svc.addComment>>;
       let fastResponseEnqueued = false;
       if (shouldAutoApproveReviewComment) {
+        assertRunForReviewDecision(req);
         const transition = applyIssueExecutionPolicyTransition({
           issue: currentIssue,
           policy: currentExecutionPolicy,

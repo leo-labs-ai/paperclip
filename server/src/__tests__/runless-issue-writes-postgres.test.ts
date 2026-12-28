@@ -11,7 +11,9 @@ import {
   companies,
   companyMemberships,
   createDb,
+  heartbeatRuns,
   issueComments,
+  issueExecutionDecisions,
   issues,
   issueThreadInteractions,
 } from "@paperclipai/db";
@@ -183,5 +185,92 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
     expect(response.body.details.code).toBe("interaction_run_attribution_required");
     const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction.id));
     expect(row.status).toBe("pending");
+  });
+
+  const patch = (issueId: string, token: string, body: object) =>
+    request(app).patch(`/api/issues/${issueId}`).set("authorization", `Bearer ${token}`).send(body);
+
+  it("refuses attachments before a reassignment stops the live run", async () => {
+    const { companyId, agentId, issueId, userId, key } = await seed(RUNLESS);
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "running", invocationSource: "on_demand", contextSnapshot: { issueId },
+    }).returning({ id: heartbeatRuns.id });
+    await db.update(issues).set({ assigneeAgentId: agentId, executionRunId: run.id }).where(eq(issues.id, issueId));
+    const response = await patch(issueId, key.token, {
+      comment: "Over to you", attachmentIds: [randomUUID()], assigneeAgentId: null, assigneeUserId: userId,
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toContain("attachments require");
+    const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(row.status).toBe("running");
+    expect(await attempts(companyId)).toHaveLength(0);
+  });
+
+  it.each(["done", "cancelled"])("does not expire a pending confirmation by moving the issue to %s", async (status) => {
+    const { companyId, issueId, key } = await seed(RUNLESS);
+    const [interaction] = await db.insert(issueThreadInteractions).values({
+      companyId, issueId, kind: "request_confirmation", status: "pending", continuationPolicy: "none",
+      requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
+      payload: { version: 1, prompt: "Proceed?" } as never,
+    }).returning({ id: issueThreadInteractions.id });
+    const refused = await patch(issueId, key.token, { status });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.details.code).toBe("pending_interaction_run_required");
+    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction.id));
+    expect(row.status).toBe("pending");
+    const [open] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(open.status).toBe("todo");
+
+    await db.update(issueThreadInteractions).set({ status: "accepted" }).where(eq(issueThreadInteractions.id, interaction.id));
+    const closed = await patch(issueId, key.token, { status });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+  });
+
+  async function startReview(issueId: string, participant: { type: "agent"; agentId: string } | { type: "user"; userId: string }) {
+    const stageId = randomUUID();
+    await db.update(issues).set({
+      status: "in_review",
+      assigneeAgentId: participant.type === "agent" ? participant.agentId : null,
+      assigneeUserId: participant.type === "user" ? participant.userId : null,
+      executionPolicy: {
+        mode: "normal", commentRequired: true,
+        stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), ...participant }] }],
+      } as never,
+      executionState: {
+        status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
+        currentParticipant: participant, returnAssignee: participant, completedStageIds: [],
+        lastDecisionId: null, lastDecisionOutcome: null,
+      } as never,
+    }).where(eq(issues.id, issueId));
+  }
+
+  it("does not record a review decision from a comment or an update", async () => {
+    const { agentId, issueId, key } = await seed(RUNLESS);
+    await startReview(issueId, { type: "agent", agentId });
+    const responses = [
+      await request(app).post(`/api/issues/${issueId}/comments`)
+        .set("authorization", `Bearer ${key.token}`).send({ body: "## Review: APPROVED" }),
+      await patch(issueId, key.token, { status: "done", comment: "Approved" }),
+      await patch(issueId, key.token, { status: "in_progress", comment: "Needs changes" }),
+    ];
+    for (const response of responses) {
+      expect(response.status, JSON.stringify(response.body)).toBe(403);
+      expect(response.body.details.code).toBe("review_decision_run_required");
+    }
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue.status).toBe("in_review");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+  });
+
+  it("does not drop a person's pending review by changing the execution policy", async () => {
+    const { issueId, userId, key } = await seed(RUNLESS);
+    await startReview(issueId, { type: "user", userId });
+    const response = await patch(issueId, key.token, { executionPolicy: null, status: "done" });
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    expect(response.body.details.code).toBe("execution_policy_run_required");
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ status: "in_review", executionState: { status: "pending" } });
+    expect(issue.executionPolicy).not.toBeNull();
   });
 });
