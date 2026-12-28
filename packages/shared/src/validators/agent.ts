@@ -217,6 +217,11 @@ export const taskBridgeAgentKeyScopeSchema = z.object({
 
 export const standardAgentKeyScopeSchema = z.object({
   kind: z.literal("standard"),
+  /**
+   * Lets an external integration that has no heartbeat run comment on and
+   * update issues, under an hourly cap. Only a board user can create a key.
+   */
+  runlessIssueWrites: z.literal(true).optional(),
 }).strict();
 
 export const skillTestAgentKeyScopeSchema = z.object({

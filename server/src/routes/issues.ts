@@ -428,6 +428,8 @@ import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
   observeCrossIssueInfluence,
+  observeRunlessIssueWrite,
+  type CrossIssueInfluenceDecision,
   type CrossIssueInfluenceKind,
 } from "../services/cross-issue-influence-limit.js";
 import {
@@ -3970,20 +3972,30 @@ export function issueRoutes(
     kind: CrossIssueInfluenceKind,
   ) {
     if (req.actor.type !== "agent") return true;
-    if (!req.actor.agentId || !req.actor.runId)
-      throw crossIssueInfluenceRunContextError();
-
-    // The counter transaction locks and validates the persisted run before it
-    // derives the source issue. Never trust the API-key run header by itself.
-    const decision = await observeCrossIssueInfluence(db, {
+    const { agentId, runId, keyId, keyScope, source } = req.actor;
+    if (!agentId) throw crossIssueInfluenceRunContextError();
+    const attempt = {
       companyId: issue.companyId,
-      runId: req.actor.runId,
-      agentId: req.actor.agentId,
+      agentId,
       responsibleUserId: req.actor.onBehalfOfUserId ?? null,
       targetIssueId: issue.id,
       targetIssueIdentifier: issue.identifier ?? null,
-      kind,
-    });
+    };
+    let decision: CrossIssueInfluenceDecision | null;
+    if (runId) {
+      // The counter transaction locks and validates the persisted run before it
+      // derives the source issue. Never trust the API-key run header by itself.
+      decision = await observeCrossIssueInfluence(db, { ...attempt, runId, kind });
+    } else if (
+      // Resolving a person's question or approval always needs a run.
+      kind !== "interaction_resolution" &&
+      source === "agent_key" && keyId &&
+      keyScope?.kind === "standard" && keyScope.runlessIssueWrites
+    ) {
+      decision = await observeRunlessIssueWrite(db, { ...attempt, agentApiKeyId: keyId, kind });
+    } else {
+      throw crossIssueInfluenceRunContextError();
+    }
     if (!decision || decision.allowed) return true;
 
     const labels = await issueWriteDenialLabels(req, {

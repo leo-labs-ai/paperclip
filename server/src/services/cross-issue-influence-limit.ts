@@ -1,11 +1,14 @@
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, gt, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, heartbeatRuns, issues } from "@paperclipai/db";
-import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
+import { activityLog, agentApiKeys, heartbeatRuns, issues } from "@paperclipai/db";
+import { isUuidLike, issueWriteDenialResponse, normalizeAgentApiKeyScope } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 
 export const CROSS_ISSUE_INFLUENCE_LIMIT = 20;
+/** Hourly budget of one API key whose scope allows issue writes without a run. */
+export const RUNLESS_ISSUE_WRITE_HOURLY_LIMIT = 60;
+const RUNLESS_ISSUE_WRITE_WINDOW_MS = 60 * 60 * 1000;
 export const CROSS_ISSUE_INFLUENCE_ENFORCE_AT = new Date("2026-08-11T00:00:00.000Z");
 
 const CROSS_ISSUE_INFLUENCE_ACTIVITY = "issue.cross_issue_influence_observed";
@@ -25,6 +28,8 @@ export type CrossIssueInfluenceDecision = {
   count: number;
   cap: number;
   enforceAt: string;
+  /** Set only for writes counted per API key instead of per run. */
+  capWindow?: "hour";
 };
 
 export function crossIssueInfluenceRunContextError() {
@@ -197,6 +202,90 @@ export async function observeCrossIssueInfluence(
   });
 }
 
+/**
+ * Counts one comment or update made without a heartbeat run, for an API key
+ * whose stored scope allows it. The key row is the attribution anchor that the
+ * run row is for ordinary writes: locking it serializes concurrent attempts,
+ * and reading the scope there refuses a key that was revoked mid-request.
+ */
+export async function observeRunlessIssueWrite(
+  db: Db,
+  input: {
+    companyId: string;
+    agentId: string;
+    agentApiKeyId: string;
+    responsibleUserId?: string | null;
+    targetIssueId: string;
+    targetIssueIdentifier?: string | null;
+    kind: Exclude<CrossIssueInfluenceKind, "interaction_resolution">;
+    now?: Date;
+  },
+): Promise<CrossIssueInfluenceDecision> {
+  const now = input.now ?? new Date();
+  return db.transaction(async (tx) => {
+    const key = await tx
+      .select({ scopeConfig: agentApiKeys.scopeConfig, responsibleUserId: agentApiKeys.responsibleUserId })
+      .from(agentApiKeys)
+      .where(and(
+        eq(agentApiKeys.id, input.agentApiKeyId),
+        eq(agentApiKeys.companyId, input.companyId),
+        eq(agentApiKeys.agentId, input.agentId),
+        isNull(agentApiKeys.revokedAt),
+      ))
+      .for("update")
+      .then((rows) => rows[0] ?? null);
+    const scope = key ? normalizeAgentApiKeyScope(key.scopeConfig) : null;
+    if (!key || scope?.kind !== "standard" || !scope.runlessIssueWrites) {
+      throw crossIssueInfluenceRunContextError();
+    }
+
+    const priorCount = await tx
+      .select({ count: count() })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, input.companyId),
+        eq(activityLog.agentId, input.agentId),
+        gt(activityLog.createdAt, new Date(now.getTime() - RUNLESS_ISSUE_WRITE_WINDOW_MS)),
+        eq(activityLog.action, CROSS_ISSUE_INFLUENCE_ACTIVITY),
+        sql`${activityLog.details} ->> 'agentApiKeyId' = ${input.agentApiKeyId}`,
+      ))
+      .then((rows) => Number(rows[0]?.count ?? 0));
+    const decision: CrossIssueInfluenceDecision = {
+      allowed: priorCount < RUNLESS_ISSUE_WRITE_HOURLY_LIMIT,
+      mode: "enforce",
+      count: priorCount + 1,
+      cap: RUNLESS_ISSUE_WRITE_HOURLY_LIMIT,
+      enforceAt: CROSS_ISSUE_INFLUENCE_ENFORCE_AT.toISOString(),
+      capWindow: "hour",
+    };
+
+    const details = {
+      kind: input.kind,
+      sourceIssueId: null,
+      targetIssueId: input.targetIssueId,
+      targetIssueIdentifier: input.targetIssueIdentifier ?? null,
+      agentApiKeyId: input.agentApiKeyId,
+      ...decision,
+    };
+    await tx.insert(activityLog).values({
+      companyId: input.companyId,
+      actorType: "agent",
+      actorId: input.agentId,
+      agentId: input.agentId,
+      responsibleUserId: input.responsibleUserId ?? key.responsibleUserId ?? null,
+      action: decision.allowed ? CROSS_ISSUE_INFLUENCE_ACTIVITY : CROSS_ISSUE_INFLUENCE_REJECTED_ACTIVITY,
+      entityType: "issue",
+      entityId: input.targetIssueId,
+      details,
+      createdAt: now,
+    });
+    const logContext = { event: "runless_issue_write_cap", companyId: input.companyId, agentId: input.agentId, ...details };
+    if (decision.allowed) logger.info(logContext, "runless issue write observed");
+    else logger.warn(logContext, "runless issue write cap exceeded");
+    return decision;
+  });
+}
+
 export function crossIssueInfluenceLimitError(
   decision: CrossIssueInfluenceDecision,
   context: { actorLabel?: string | null; assigneeLabel?: string | null; issueIdentifier?: string | null } = {},
@@ -206,6 +295,7 @@ export function crossIssueInfluenceLimitError(
   const { body } = issueWriteDenialResponse("cross_issue_influence_cap_exceeded", {
     ...context,
     cap: decision.cap,
+    capWindow: decision.capWindow,
     count: decision.count,
     enforceAt: decision.enforceAt,
   });

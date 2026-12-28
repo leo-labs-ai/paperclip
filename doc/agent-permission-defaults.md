@@ -116,7 +116,16 @@ run context fails closed before mutation. A run may attempt at most 20 cross-iss
 updates, or issue-thread interaction resolutions across one shared counter. The
 server records each attempt with its source issue, target issue, run, count, and
 rollout mode, and fails closed with the cap in the error once enforcement is
-active. Writes to the run's own source issue are not counted. Assignee self-comments do not
+active. Writes to the run's own source issue are not counted.
+
+An external integration has no heartbeat run. A board user can create an API key
+for it with the scope `{ "kind": "standard", "runlessIssueWrites": true }`
+(`paperclipai token agent create --runless-issue-writes`). That key may comment on
+and update issues without a run, at most 60 times an hour in total. Each attempt is
+recorded with the agent, the key and the responsible user. All other access checks
+still apply, and resolving an issue-thread interaction still requires a run.
+
+Assignee self-comments do not
 wake the assignee, and a non-assignee comment cannot mint a mention grant.
 
 Agent @-mentions are context links only: they do not wake the mentioned agent,
