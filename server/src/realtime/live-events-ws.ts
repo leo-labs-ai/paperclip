@@ -230,7 +230,7 @@ async function authorizeUpgrade(
     .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
     .then((rows) => rows[0] ?? null);
 
-  if (!key || key.companyId !== companyId || key.scopeConfig) {
+  if (!key || key.companyId !== companyId || (key.scopeConfig && key.scopeConfig.kind !== "standard")) {
     return null;
   }
 

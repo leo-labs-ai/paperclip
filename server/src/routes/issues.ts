@@ -19745,6 +19745,11 @@ export function issueRoutes(
         !(await assertAgentMayLeaveBlocked(req, res, issue, "todo"))
       )
         return;
+      // Agent attachments bind to a run. Refuse here, before a resume comment
+      // can reopen the issue and then fail to save.
+      if (req.actor.type === "agent" && !req.actor.runId && req.body.attachmentIds?.length) {
+        throw unprocessable("Agent comment attachments require the current registered run");
+      }
       if (
         !(await assertCrossIssueInfluenceWithinRunCap(
           req,

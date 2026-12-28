@@ -109,6 +109,24 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
       expect(entry).toMatchObject({ actorType: "agent", agentId, responsibleUserId: userId, runId: null, entityId: issueId });
       expect(entry.details).toMatchObject({ agentApiKeyId: key.id, capWindow: "hour" });
     }
+    for (const action of ["issue.comment_added", "issue.updated"]) {
+      const [entry] = await attempts(companyId, action);
+      expect(entry, action).toMatchObject({ actorType: "agent", actorId: agentId, agentId, runId: null, entityId: issueId });
+    }
+  });
+
+  it("refuses attachments before a resume comment reopens the issue", async () => {
+    const { companyId, agentId, issueId, key } = await seed(RUNLESS);
+    await db.update(issues).set({ status: "done", assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+    const response = await request(app)
+      .post(`/api/issues/${issueId}/comments`)
+      .set("authorization", `Bearer ${key.token}`)
+      .send({ body: "Continue", resume: true, attachmentIds: [randomUUID()] });
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toContain("attachments require");
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue.status).toBe("done");
+    expect(await attempts(companyId)).toHaveLength(0);
   });
 
   it("stops at the hourly cap and frees the budget an hour later", async () => {

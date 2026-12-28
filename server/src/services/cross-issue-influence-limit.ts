@@ -221,7 +221,6 @@ export async function observeRunlessIssueWrite(
     now?: Date;
   },
 ): Promise<CrossIssueInfluenceDecision> {
-  const now = input.now ?? new Date();
   return db.transaction(async (tx) => {
     const key = await tx
       .select({ scopeConfig: agentApiKeys.scopeConfig, responsibleUserId: agentApiKeys.responsibleUserId })
@@ -239,6 +238,8 @@ export async function observeRunlessIssueWrite(
       throw crossIssueInfluenceRunContextError();
     }
 
+    // Read the clock under the lock, so a write that queued uses a current window.
+    const now = input.now ?? new Date();
     const priorCount = await tx
       .select({ count: count() })
       .from(activityLog)
