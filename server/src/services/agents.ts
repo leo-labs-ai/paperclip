@@ -145,7 +145,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           name,
           keyHash,
           responsibleUserId: options?.responsibleUserId?.trim() || null,
-          scopeConfig: scope.kind === "standard" ? null : scope,
+          scopeConfig: scope.kind === "standard" && !scope.runlessIssueWrites ? null : scope,
         })
         .returning()
         .then((rows) => rows[0]);

@@ -14,6 +14,7 @@ interface AgentTokenOptions extends BaseClientOptions {
   companyId?: string;
   agent?: string;
   name?: string;
+  runlessIssueWrites?: boolean;
 }
 
 interface BoardTokenOptions extends BaseClientOptions {
@@ -69,11 +70,15 @@ export function registerTokenCommands(program: Command): void {
       .requiredOption("-C, --company-id <id>", "Company ID")
       .requiredOption("--agent <agent>", "Agent ID, shortname, or unambiguous name")
       .option("--name <name>", "API key label", "cli-agent")
+      .option("--runless-issue-writes", "Let this key comment on and update issues without a heartbeat run (hourly cap)")
       .action(async (opts: AgentTokenOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
           const agentRow = await resolveAgent(ctx.api, ctx.companyId ?? "", opts.agent ?? "");
-          const payload = createAgentKeySchema.parse({ name: opts.name });
+          const payload = createAgentKeySchema.parse({
+            name: opts.name,
+            ...(opts.runlessIssueWrites ? { scope: { kind: "standard", runlessIssueWrites: true } } : {}),
+          });
           const key = await ctx.api.post<CreatedAgentKey>(apiPath`/api/agents/${agentRow.id}/keys`, payload);
           if (!key) throw new Error("Failed to create agent API key");
           printOutput(

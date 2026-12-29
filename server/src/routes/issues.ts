@@ -428,8 +428,16 @@ import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
   observeCrossIssueInfluence,
+  observeRunlessIssueWrite,
+  type CrossIssueInfluenceDecision,
   type CrossIssueInfluenceKind,
 } from "../services/cross-issue-influence-limit.js";
+import {
+  RUNLESS_COMMENT_FIELDS,
+  RUNLESS_UPDATE_FIELDS,
+  RUNLESS_WORKFLOW_FIELDS,
+  issueAwaitsPerson,
+} from "../services/runless-issue-writes.js";
 import {
   NativeSessionSteeringError,
 } from "../services/native-runtime/native-session-executor.js";
@@ -3970,20 +3978,30 @@ export function issueRoutes(
     kind: CrossIssueInfluenceKind,
   ) {
     if (req.actor.type !== "agent") return true;
-    if (!req.actor.agentId || !req.actor.runId)
-      throw crossIssueInfluenceRunContextError();
-
-    // The counter transaction locks and validates the persisted run before it
-    // derives the source issue. Never trust the API-key run header by itself.
-    const decision = await observeCrossIssueInfluence(db, {
+    const { agentId, runId, keyId, keyScope, source } = req.actor;
+    if (!agentId) throw crossIssueInfluenceRunContextError();
+    const attempt = {
       companyId: issue.companyId,
-      runId: req.actor.runId,
-      agentId: req.actor.agentId,
+      agentId,
       responsibleUserId: req.actor.onBehalfOfUserId ?? null,
       targetIssueId: issue.id,
       targetIssueIdentifier: issue.identifier ?? null,
-      kind,
-    });
+    };
+    let decision: CrossIssueInfluenceDecision | null;
+    if (runId) {
+      // The counter transaction locks and validates the persisted run before it
+      // derives the source issue. Never trust the API-key run header by itself.
+      decision = await observeCrossIssueInfluence(db, { ...attempt, runId, kind });
+    } else if (
+      // Resolving a person's question or approval always needs a run.
+      kind !== "interaction_resolution" &&
+      source === "agent_key" && keyId &&
+      keyScope?.kind === "standard" && keyScope.runlessIssueWrites
+    ) {
+      decision = await observeRunlessIssueWrite(db, { ...attempt, agentApiKeyId: keyId, kind });
+    } else {
+      throw crossIssueInfluenceRunContextError();
+    }
     if (!decision || decision.allowed) return true;
 
     const labels = await issueWriteDenialLabels(req, {
@@ -5948,6 +5966,37 @@ export function issueRoutes(
       resource: { type: "company", companyId },
     });
     return decision.allowed;
+  }
+
+  /** An API key that a board user allowed to write without a heartbeat run, used without one. */
+  function isRunlessIssueWriter(req: Request) {
+    return req.actor.type === "agent" && !req.actor.runId &&
+      req.actor.keyScope?.kind === "standard" && req.actor.keyScope.runlessIssueWrites === true;
+  }
+
+  function assertRunlessWriteFields(req: Request, allowed: ReadonlySet<string>) {
+    if (!isRunlessIssueWriter(req)) return;
+    const refused = Object.keys(req.body).filter((key) => req.body[key] !== undefined && !allowed.has(key));
+    if (refused.length > 0) {
+      throw forbidden(`These fields require a heartbeat run: ${refused.join(", ")}`, {
+        code: "runless_write_field_not_allowed",
+        fields: refused,
+      });
+    }
+  }
+
+  async function assertRunlessWorkflowChangeAllowed(
+    req: Request,
+    issue: { id: string; companyId: string },
+    dbOrTx: Pick<Db, "select"> = db,
+  ) {
+    if (!isRunlessIssueWriter(req) || !RUNLESS_WORKFLOW_FIELDS.some((key) => req.body[key] !== undefined)) return;
+    if (await issueAwaitsPerson(dbOrTx, issue)) {
+      throw conflict(
+        "This issue has a review or an open request to a person. Changing its status, assignee or blockers requires a heartbeat run or a board user.",
+        { code: "runless_workflow_change_not_allowed" },
+      );
+    }
   }
 
   function requireAgentRunId(req: Request, res: Response) {
@@ -14649,6 +14698,7 @@ export function issueRoutes(
       );
       if (!existing) return;
       if (!(await assertIssueReadAllowed(req, res, existing))) return;
+      assertRunlessWriteFields(req, RUNLESS_UPDATE_FIELDS);
       const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
       if (req.body.expectedStatusVersion !== undefined && (
         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
@@ -15055,6 +15105,7 @@ export function issueRoutes(
       if (watchdogRecovery && closedExecutionWorkspace) {
         throw conflict("Watchdog recovery cannot reopen an execution workspace; use the ordinary resume flow.");
       }
+      await assertRunlessWorkflowChangeAllowed(req, existing);
       const isAgentWorkUpdate =
         req.actor.type === "agent" &&
         (Object.keys(updateFields).length > 0 ||
@@ -15822,7 +15873,8 @@ export function issueRoutes(
         Boolean(decision) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
-        reviewPolicySensitiveMutationRequested;
+        reviewPolicySensitiveMutationRequested ||
+        isRunlessIssueWriter(req);
       const scopedPatchRun =
         typeof actor.runId === "string" && actor.runId.trim().length > 0
           ? {
@@ -15868,6 +15920,7 @@ export function issueRoutes(
               await runBeforeScopedHeartbeatWrite();
               await lockScopedHeartbeatRun(tx, scopedPatchRun);
             }
+            await assertRunlessWorkflowChangeAllowed(req, existing, tx);
             if (agentCommentUpdate) await assertAgentInteraction(tx, {
               companyId: existing.companyId, actorAgentId: actor.agentId,
               operation: "comment", issueId: id, texts: [commentBody], lock: true,
@@ -19733,6 +19786,7 @@ export function issueRoutes(
         !(await assertAgentMayLeaveBlocked(req, res, issue, "todo"))
       )
         return;
+      assertRunlessWriteFields(req, RUNLESS_COMMENT_FIELDS);
       if (
         !(await assertCrossIssueInfluenceWithinRunCap(
           req,
@@ -19917,6 +19971,9 @@ export function issueRoutes(
       let comment: Awaited<ReturnType<typeof svc.addComment>>;
       let fastResponseEnqueued = false;
       if (shouldAutoApproveReviewComment) {
+        if (isRunlessIssueWriter(req)) {
+          throw forbidden("Agent review decisions require a heartbeat run", { code: "review_decision_run_required" });
+        }
         const transition = applyIssueExecutionPolicyTransition({
           issue: currentIssue,
           policy: currentExecutionPolicy,

@@ -73,6 +73,18 @@ describe("describeIssueWriteDenial", () => {
     expect(copy.sanctionedPath).toContain("next heartbeat");
   });
 
+  it("names the hour, not a run, when an API key spends its run-less budget", () => {
+    const copy = describeIssueWriteDenial("cross_issue_influence_cap_exceeded", {
+      cap: 60,
+      capWindow: "hour",
+      count: 61,
+    });
+    expect(copy.status).toBe(429);
+    expect(copy.boundary).toContain("60");
+    expect(copy.description).toContain("attempt 61");
+    expect(copy.sanctionedPath).not.toContain("next heartbeat");
+  });
+
   it("defaults the cap to the shipped limit when context omits it", () => {
     const copy = describeIssueWriteDenial("cross_issue_influence_cap_exceeded");
     expect(copy.boundary).toContain("20");

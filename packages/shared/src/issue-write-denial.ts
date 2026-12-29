@@ -73,8 +73,10 @@ export interface IssueWriteDenialContext {
   issueIdentifier?: string | null;
   /** Board path of the target issue, e.g. `/TASK/issues/TASK-482`. */
   issuePath?: string | null;
-  /** Per-run cross-issue influence cap. */
+  /** Issue-write cap for the window named by `capWindow`. */
   cap?: number | null;
+  /** What the cap counts over: one heartbeat run (default), or an hour for a key that writes without a run. */
+  capWindow?: "run" | "hour" | null;
   /** Attempt count that tripped the cap. */
   count?: number | null;
   /** ISO timestamp at which log-only rollout becomes enforcement. */
@@ -245,6 +247,22 @@ export function describeIssueWriteDenial(
     case "cross_issue_influence_cap_exceeded": {
       const cap = context.cap ?? 20;
       const attempt = context.count ?? null;
+      if (context.capWindow === "hour") {
+        return {
+          code,
+          status: 429,
+          tone: "cap",
+          boundary: `Hourly cap of ${cap} writes without a run`,
+          title: "This API key has spent its hourly issue-write budget",
+          description:
+            `An API key that writes without a heartbeat run may make at most ${cap} comments or ` +
+            `task updates combined in an hour${attempt !== null ? `; this was attempt ${attempt}` : ""}. The ` +
+            `cap bounds runaway loops — it is a rate backstop, not a permission decision, so ` +
+            `${actor} is still allowed to write to ${issue}.`,
+          whoCanAct: `${actor} once earlier writes are more than an hour old, or ${assignee} on ${issue} directly.`,
+          sanctionedPath: `Consolidate what is left into one comment, and retry later.`,
+        };
+      }
       return {
         code,
         status: 429,
