@@ -11,13 +11,18 @@ import {
   companies,
   companyMemberships,
   createDb,
+  decisions,
+  decisionTargetIssues,
   heartbeatRuns,
   issueComments,
   issueExecutionDecisions,
+  issueRecoveryActions,
   issues,
   issueThreadInteractions,
+  approvals,
+  issueApprovals,
 } from "@paperclipai/db";
-import type { AgentApiKeyScope } from "@paperclipai/shared";
+import { ATTENTION_SOURCE_KINDS, type AgentApiKeyScope, type AttentionSourceKind } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -212,7 +217,7 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
   });
 
   const WORKFLOW_CHANGES = (workerId: string) => [
-    { status: "done" }, { status: "cancelled" }, { status: "todo" }, { assigneeAgentId: workerId, assigneeUserId: null },
+    { status: "done" }, { status: "cancelled" }, { status: "todo" }, { assigneeAgentId: workerId, assigneeUserId: null }, { blockedByIssueIds: [] },
   ];
   async function expectWorkflowLocked(issueId: string, workerId: string, token: string) {
     const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -247,6 +252,50 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
     expect(row.status).toBe("pending");
   });
 
+  /** How to open each request that Attention shows a person for an issue. Null: the source does not belong to an issue. */
+  type Seeded = Awaited<ReturnType<typeof seed>>;
+  const OPEN_REQUEST: Record<AttentionSourceKind, ((seeded: Seeded) => Promise<unknown>) | null> = {
+    issue_thread_interaction: ({ companyId, issueId }) => db.insert(issueThreadInteractions).values({
+      companyId, issueId, kind: "ask_user_questions", status: "pending", continuationPolicy: "none",
+      requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", payload: { version: 1, questions: [] } as never,
+    }),
+    approval: async ({ companyId, issueId }) => {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", payload: {} }).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval.id });
+    },
+    decision: async ({ companyId, agentId, issueId }) => {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded" });
+      const [decision] = await db.insert(decisions).values({
+        companyId, originAgentId: agentId, originIssueId: issueId, originRunId: runId, title: "Choose", body: "Which?",
+        options: [], expiresAt: new Date(Date.now() + 86_400_000), signedSpec: "test", targetSnapshots: {},
+      }).returning();
+      await db.insert(decisionTargetIssues).values({ companyId, decisionId: decision.id, issueId });
+    },
+    recovery_action: async ({ companyId, agentId, issueId }) => {
+      // Its own issue: an older rule already keeps an agent off the recovery of another owner.
+      await db.update(issues).set({ status: "blocked", assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+      await db.insert(issueRecoveryActions).values({
+        companyId, sourceIssueId: issueId, kind: "test", ownerType: "board", cause: "test", fingerprint: issueId, nextAction: "Look",
+      });
+    },
+    blocker_attention: ({ issueId }) => db.update(issues)
+      .set({ status: "blocked", unblockDescriptor: { owner: "board", action: "Buy a licence" } }).where(eq(issues.id, issueId)),
+    review: ({ issueId }) => db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId)),
+    join_request: null, productivity_review: null, failed_run: null, budget_alert: null, agent_error_alert: null,
+  };
+
+  // Fails for a new source, so that someone decides whether issueAwaitsPerson must know it.
+  it("knows every attention source", () => {
+    expect(Object.keys(OPEN_REQUEST).sort()).toEqual([...ATTENTION_SOURCE_KINDS].sort());
+  });
+
+  it.each(ATTENTION_SOURCE_KINDS.filter((kind) => OPEN_REQUEST[kind]))("leaves an issue with an open %s alone", async (kind) => {
+    const seeded = await seed(RUNLESS);
+    await OPEN_REQUEST[kind]!(seeded);
+    await expectWorkflowLocked(seeded.issueId, seeded.workerId, seeded.key.token);
+  });
+
   it.each([
     { status: "in_review" }, { status: "todo", reviewPolicy: "human_only" as const },
   ])("leaves the status and assignee of a reviewed issue alone: %o", async (fields) => {
@@ -269,7 +318,7 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
     const { companyId, issueId, key } = await seed(RUNLESS);
     for (const body of [
       { executionPolicy: null }, { reviewPolicy: "anyone" }, { reviewRequest: null }, { hiddenAt: new Date().toISOString() },
-      { parentId: null }, { projectId: null }, 
+      { visibility: "private" }, { parentId: null }, { projectId: null }, 
     ]) {
       const response = await patch(issueId, key.token, body);
       expect(response.status, JSON.stringify([body, response.body])).toBe(403);

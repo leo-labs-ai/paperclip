@@ -126,9 +126,11 @@ recorded with the agent, the key and the responsible user. A request that names 
 of the agent's own runs follows the per-run rules above instead. All other access
 checks still apply. Without a run, the key may send only a comment body, and only
 these update fields: title, description, priority, labels, blockers, comment,
-status and assignee. It cannot change the status or assignee of an issue that is
-in review, has a review or execution policy, or has a pending interaction or
-approval. It also cannot resolve an interaction or record a review decision.
+status and assignee. It cannot change the status, assignee or blockers of an issue
+that is in review, has a review policy or review stages, or has an open request to
+a person: an interaction, an approval, a decision, a recovery action, or a blocker
+that a person must clear. It also cannot resolve an interaction or record a review
+decision.
 
 Assignee self-comments do not
 wake the assignee, and a non-assignee comment cannot mint a mention grant.
