@@ -31,7 +31,8 @@ export const RUNLESS_COMMENT_FIELDS: ReadonlySet<string> = new Set(["body"]);
  * interaction, recovery action, review, and a blocker that a person must clear.
  *
  * Locks the issue row. In a transaction, this keeps new requests out until the
- * update commits, because each one holds a foreign key to the issue.
+ * update commits, because inserting one takes a key lock on the issue. It does
+ * not stop an open recovery action from passing to a person in that moment.
  */
 export async function issueAwaitsPerson(
   dbOrTx: Pick<Db, "select">,
