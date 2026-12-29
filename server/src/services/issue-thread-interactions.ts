@@ -2442,27 +2442,6 @@ function claimIdMatches(claimId: string) {
   return sql`${issueThreadInteractions.result} ->> 'claimId' = ${claimId}`;
 }
 
-/** The pending interactions that closing the issue with this status expires. */
-function pendingInteractionsExpiredByClose(issue: { id: string; companyId: string; status: string }) {
-  return and(
-    eq(issueThreadInteractions.companyId, issue.companyId),
-    eq(issueThreadInteractions.issueId, issue.id),
-    eq(issueThreadInteractions.status, "pending"),
-    // Completed work retains ordinary historical questions for later
-    // human answers. Cancellation and governed requests still expire.
-    issue.status === "done" ? sql`not ${historicalQuestionCondition()}` : undefined,
-    // A routine offer is made after the task is done and stays open;
-    // cancelling the task still withdraws it.
-    issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,
-    // A bar proposal stays open after its conversation is done.
-    issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_responsibility_bar") : undefined,
-    // So does an automation proposal.
-    issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_automation") : undefined,
-    // And proposed dashboard changes.
-    issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_dashboard_changes") : undefined,
-  );
-}
-
 export function issueThreadInteractionService(
   db: Db,
   opts: IssueThreadInteractionServiceOptions = {},
@@ -6549,16 +6528,6 @@ export function issueThreadInteractionService(
       if (expired.length) await db.delete(toolOauthStates).where(inArray(toolOauthStates.interactionId, expired.map((item) => item.id)));
       return expired;
     },
-    hasPendingInteractionsExpiredByClose: async (issue: { id: string; companyId: string; status: string }) => {
-      if (!isTerminalIssueStatus(issue.status)) return false;
-      const rows = await db
-        .select({ id: issueThreadInteractions.id })
-        .from(issueThreadInteractions)
-        .where(pendingInteractionsExpiredByClose(issue))
-        .limit(1);
-      return rows.length > 0;
-    },
-
     expirePendingInteractionsForTerminalIssue: async (
       issue: { id: string; companyId: string; status: string },
       actor: InteractionActor = {},
@@ -6568,7 +6537,23 @@ export function issueThreadInteractionService(
         .select()
         .from(issueThreadInteractions)
         .where(
-          pendingInteractionsExpiredByClose(issue),
+          and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.status, "pending"),
+            // Completed work retains ordinary historical questions for later
+            // human answers. Cancellation and governed requests still expire.
+            issue.status === "done" ? sql`not ${historicalQuestionCondition()}` : undefined,
+            // A routine offer is made after the task is done and stays open;
+            // cancelling the task still withdraws it.
+            issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,
+            // A bar proposal stays open after its conversation is done.
+            issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_responsibility_bar") : undefined,
+            // So does an automation proposal.
+            issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_automation") : undefined,
+            // And proposed dashboard changes.
+            issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_dashboard_changes") : undefined,
+          ),
         );
       if (rows.length === 0) return [];
 

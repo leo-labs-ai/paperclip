@@ -66,6 +66,11 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
       id: agentId, companyId, name: "Integration", role: "general", status: "paused",
       adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {},
     });
+    const workerId = randomUUID();
+    await db.insert(agents).values({
+      id: workerId, companyId, name: "Worker", role: "general", status: "idle",
+      adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
     await db.insert(authUsers).values({
       id: userId, name: "Operator", email: `${userId}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date(),
     });
@@ -76,7 +81,7 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
       id: issueId, companyId, identifier: `${prefix}-1`, title: "Target", status: "todo", priority: "medium",
     });
     const key = await agentService(db).createApiKey(agentId, "integration", scope, { responsibleUserId: userId });
-    return { companyId, agentId, issueId, userId, key };
+    return { companyId, agentId, workerId, issueId, userId, key };
   }
 
   const comment = (issueId: string, token: string) =>
@@ -124,8 +129,8 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
       .post(`/api/issues/${issueId}/comments`)
       .set("authorization", `Bearer ${key.token}`)
       .send({ body: "Continue", resume: true, attachmentIds: [randomUUID()] });
-    expect(response.status, JSON.stringify(response.body)).toBe(422);
-    expect(response.body.error).toContain("attachments require");
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    expect(response.body.details.fields).toContain("attachmentIds");
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue.status).toBe("done");
     expect(await attempts(companyId)).toHaveLength(0);
@@ -199,31 +204,78 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
     const response = await patch(issueId, key.token, {
       comment: "Over to you", attachmentIds: [randomUUID()], assigneeAgentId: null, assigneeUserId: userId,
     });
-    expect(response.status, JSON.stringify(response.body)).toBe(422);
-    expect(response.body.error).toContain("attachments require");
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    expect(response.body.details.fields).toContain("attachmentIds");
     const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     expect(row.status).toBe("running");
     expect(await attempts(companyId)).toHaveLength(0);
   });
 
-  it.each(["done", "cancelled"])("does not expire a pending confirmation by moving the issue to %s", async (status) => {
-    const { companyId, issueId, key } = await seed(RUNLESS);
+  const WORKFLOW_CHANGES = (workerId: string) => [
+    { status: "done" }, { status: "cancelled" }, { status: "todo" }, { assigneeAgentId: workerId, assigneeUserId: null },
+  ];
+  async function expectWorkflowLocked(issueId: string, workerId: string, token: string) {
+    const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+    for (const body of WORKFLOW_CHANGES(workerId)) {
+      const response = await patch(issueId, token, body);
+      expect(response.status, JSON.stringify([body, response.body])).toBe(409);
+      // An older rule refuses to reopen a closed, unassigned issue before this one is reached.
+      if (response.body.error !== "Issue follow-up requires an assigned agent") {
+        expect(response.body.details?.code, JSON.stringify([body, response.body])).toBe("runless_workflow_change_not_allowed");
+      }
+    }
+    expect((await patch(issueId, token, { title: "Still editable" })).status).toBe(200);
+    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(after).toMatchObject({
+      title: "Still editable", status: before.status, assigneeAgentId: before.assigneeAgentId,
+      assigneeUserId: before.assigneeUserId, executionState: before.executionState,
+    });
+  }
+
+  it.each([
+    ["request_confirmation", "todo"], ["request_confirmation", "done"], ["connection_intent", "todo"],
+  ])("leaves a pending %s on a %s issue alone", async (kind, status) => {
+    const { companyId, workerId, issueId, key } = await seed(RUNLESS);
+    await db.update(issues).set({ status }).where(eq(issues.id, issueId));
     const [interaction] = await db.insert(issueThreadInteractions).values({
-      companyId, issueId, kind: "request_confirmation", status: "pending", continuationPolicy: "none",
+      companyId, issueId, kind, status: "pending", continuationPolicy: "none",
       requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
       payload: { version: 1, prompt: "Proceed?" } as never,
     }).returning({ id: issueThreadInteractions.id });
-    const refused = await patch(issueId, key.token, { status });
-    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
-    expect(refused.body.details.code).toBe("pending_interaction_run_required");
+    await expectWorkflowLocked(issueId, workerId, key.token);
     const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction.id));
     expect(row.status).toBe("pending");
-    const [open] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(open.status).toBe("todo");
+  });
 
-    await db.update(issueThreadInteractions).set({ status: "accepted" }).where(eq(issueThreadInteractions.id, interaction.id));
-    const closed = await patch(issueId, key.token, { status });
-    expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+  it.each([
+    { status: "in_review" }, { status: "todo", reviewPolicy: "human_only" as const },
+  ])("leaves the status and assignee of a reviewed issue alone: %o", async (fields) => {
+    const { workerId, issueId, key } = await seed(RUNLESS);
+    await db.update(issues).set(fields).where(eq(issues.id, issueId));
+    await expectWorkflowLocked(issueId, workerId, key.token);
+  });
+
+  it("can assign and close an issue that nobody has to decide on", async () => {
+    const { workerId, issueId, key } = await seed(RUNLESS);
+    for (const body of [{ assigneeAgentId: workerId }, { status: "done", comment: "Finished outside" }]) {
+      const response = await patch(issueId, key.token, body);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    }
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ assigneeAgentId: workerId, status: "done" });
+  });
+
+  it("refuses every other field", async () => {
+    const { companyId, issueId, key } = await seed(RUNLESS);
+    for (const body of [
+      { executionPolicy: null }, { reviewPolicy: "anyone" }, { reviewRequest: null }, { hiddenAt: new Date().toISOString() },
+      { parentId: null }, { projectId: null }, 
+    ]) {
+      const response = await patch(issueId, key.token, body);
+      expect(response.status, JSON.stringify([body, response.body])).toBe(403);
+      expect(response.body.details.code).toBe("runless_write_field_not_allowed");
+    }
+    expect(await attempts(companyId)).toHaveLength(0);
   });
 
   async function startReview(issueId: string, participant: { type: "agent"; agentId: string } | { type: "user"; userId: string }) {
@@ -244,33 +296,22 @@ describeEmbeddedPostgres("issue writes without a heartbeat run", () => {
     }).where(eq(issues.id, issueId));
   }
 
-  it("does not record a review decision from a comment or an update", async () => {
-    const { agentId, issueId, key } = await seed(RUNLESS);
-    await startReview(issueId, { type: "agent", agentId });
-    const responses = [
-      await request(app).post(`/api/issues/${issueId}/comments`)
-        .set("authorization", `Bearer ${key.token}`).send({ body: "## Review: APPROVED" }),
-      await patch(issueId, key.token, { status: "done", comment: "Approved" }),
-      await patch(issueId, key.token, { status: "in_progress", comment: "Needs changes" }),
-    ];
-    for (const response of responses) {
-      expect(response.status, JSON.stringify(response.body)).toBe(403);
-      expect(response.body.details.code).toBe("review_decision_run_required");
-    }
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(issue.status).toBe("in_review");
-    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
-  });
-
-  it("does not drop a person's pending review by changing the execution policy", async () => {
-    const { issueId, userId, key } = await seed(RUNLESS);
-    await startReview(issueId, { type: "user", userId });
-    const response = await patch(issueId, key.token, { executionPolicy: null, status: "done" });
+  it("does not record a review decision, as participant or for a person", async () => {
+    const own = await seed(RUNLESS);
+    await startReview(own.issueId, { type: "agent", agentId: own.agentId });
+    const response = await request(app).post(`/api/issues/${own.issueId}/comments`)
+      .set("authorization", `Bearer ${own.key.token}`).send({ body: "## Review: APPROVED" });
     expect(response.status, JSON.stringify(response.body)).toBe(403);
-    expect(response.body.details.code).toBe("execution_policy_run_required");
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(issue).toMatchObject({ status: "in_review", executionState: { status: "pending" } });
-    expect(issue.executionPolicy).not.toBeNull();
+    expect(response.body.details.code).toBe("review_decision_run_required");
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, own.issueId))).toHaveLength(0);
+    await expectWorkflowLocked(own.issueId, own.workerId, own.key.token);
+
+    const persons = await seed(RUNLESS);
+    await startReview(persons.issueId, { type: "user", userId: persons.userId });
+    await expectWorkflowLocked(persons.issueId, persons.workerId, persons.key.token);
+    // A stage that has not started yet must not be skipped either.
+    await db.update(issues).set({ status: "todo", executionState: null }).where(eq(issues.id, persons.issueId));
+    await expectWorkflowLocked(persons.issueId, persons.workerId, persons.key.token);
+    expect(await db.select().from(issueExecutionDecisions)).toHaveLength(0);
   });
 });

@@ -3658,6 +3658,13 @@ async function recordAgentChildTaskRead(db: Db, req: Request, issue: { id: strin
 /** How long a Retry answer waits for admission before it reports the saved request as accepted. */
 const TASK_RETRY_ANSWER_ADMISSION_WAIT_MS = 5_000;
 
+const RUNLESS_WORKFLOW_FIELDS = ["status", "assigneeAgentId", "assigneeUserId"] as const;
+/** What an API key with `runlessIssueWrites` may send when it has no heartbeat run. */
+const RUNLESS_UPDATE_FIELDS: ReadonlySet<string> = new Set([
+  "title", "description", "priority", "labelIds", "blockedByIssueIds", "comment", ...RUNLESS_WORKFLOW_FIELDS,
+]);
+const RUNLESS_COMMENT_FIELDS: ReadonlySet<string> = new Set(["body"]);
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -5962,22 +5969,76 @@ export function issueRoutes(
     return decision.allowed;
   }
 
-  /** Only an API key with `runlessIssueWrites` gets past the write guard like this. */
-  function isRunlessAgent(req: Request) {
-    return req.actor.type === "agent" && !req.actor.runId;
+  /** An API key that a board user allowed to write without a heartbeat run, used without one. */
+  function isRunlessIssueWriter(req: Request) {
+    return req.actor.type === "agent" && !req.actor.runId &&
+      req.actor.keyScope?.kind === "standard" && req.actor.keyScope.runlessIssueWrites === true;
   }
 
-  // Agent attachments bind to a run. Call this before any side effect: the
-  // comment service refuses them too, but only after a reopen or a run stop.
-  function assertRunForAgentAttachments(req: Request) {
-    if (isRunlessAgent(req) && req.body.attachmentIds?.length) {
-      throw unprocessable("Agent comment attachments require the current registered run");
+  // An allowlist, so that a field added later needs a run until someone decides otherwise.
+  function assertRunlessWriteFields(req: Request, allowed: ReadonlySet<string>) {
+    if (!isRunlessIssueWriter(req)) return;
+    const refused = Object.keys(req.body).filter((key) => req.body[key] !== undefined && !allowed.has(key));
+    if (refused.length > 0) {
+      throw forbidden(`These fields require a heartbeat run: ${refused.join(", ")}`, {
+        code: "runless_write_field_not_allowed",
+        fields: refused,
+      });
     }
   }
 
-  function assertRunForReviewDecision(req: Request) {
-    if (isRunlessAgent(req)) {
-      throw forbidden("Agent review decisions require a heartbeat run", { code: "review_decision_run_required" });
+  /**
+   * Status and assignee changes can settle, skip or expire what a person was
+   * asked to decide. A write without a run may not make them while the issue has
+   * a review or an open request. In a transaction, the row lock keeps new
+   * interactions and approvals out until the update commits.
+   */
+  async function assertRunlessWorkflowChangeAllowed(
+    req: Request,
+    issue: { id: string; companyId: string },
+    dbOrTx: Pick<Db, "select"> = db,
+  ) {
+    if (!isRunlessIssueWriter(req) || !RUNLESS_WORKFLOW_FIELDS.some((key) => req.body[key] !== undefined)) return;
+    const [current] = await dbOrTx
+      .select({
+        status: issueRows.status,
+        reviewPolicy: issueRows.reviewPolicy,
+        executionPolicy: issueRows.executionPolicy,
+        executionState: issueRows.executionState,
+      })
+      .from(issueRows)
+      .where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)))
+      .for("update");
+    if (!current) throw notFound("Issue not found");
+    const [pendingInteraction] = await dbOrTx
+      .select({ id: issueThreadInteractions.id })
+      .from(issueThreadInteractions)
+      .where(and(
+        eq(issueThreadInteractions.companyId, issue.companyId),
+        eq(issueThreadInteractions.issueId, issue.id),
+        eq(issueThreadInteractions.status, "pending"),
+      ))
+      .limit(1);
+    const [pendingApproval] = await dbOrTx
+      .select({ id: approvals.id })
+      .from(issueApprovals)
+      .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+      .where(and(
+        eq(issueApprovals.companyId, issue.companyId),
+        eq(issueApprovals.issueId, issue.id),
+        inArray(approvals.status, ["pending", "revision_requested"]),
+      ))
+      .limit(1);
+    const hasReview =
+      current.status === "in_review" ||
+      (current.reviewPolicy !== null && current.reviewPolicy !== "anyone") ||
+      current.executionState !== null ||
+      (normalizeIssueExecutionPolicy(current.executionPolicy ?? null)?.stages.length ?? 0) > 0;
+    if (hasReview || pendingInteraction || pendingApproval) {
+      throw conflict(
+        "This issue has a review or an open request. Changing its status or assignee requires a heartbeat run or a board user.",
+        { code: "runless_workflow_change_not_allowed" },
+      );
     }
   }
 
@@ -15086,11 +15147,8 @@ export function issueRoutes(
       if (watchdogRecovery && closedExecutionWorkspace) {
         throw conflict("Watchdog recovery cannot reopen an execution workspace; use the ordinary resume flow.");
       }
-      assertRunForAgentAttachments(req);
-      // Removing the policy would drop a pending review, then let the issue close.
-      if (isRunlessAgent(req) && req.body.executionPolicy !== undefined) {
-        throw forbidden("Agent execution policy changes require a heartbeat run", { code: "execution_policy_run_required" });
-      }
+      assertRunlessWriteFields(req, RUNLESS_UPDATE_FIELDS);
+      await assertRunlessWorkflowChangeAllowed(req, existing);
       const isAgentWorkUpdate =
         req.actor.type === "agent" &&
         (Object.keys(updateFields).length > 0 ||
@@ -15251,7 +15309,6 @@ export function issueRoutes(
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
       });
-      if (transition.decision) assertRunForReviewDecision(req);
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
         const nextExecutionState = transition.patch.executionState;
@@ -15297,16 +15354,6 @@ export function issueRoutes(
 
       const nextStatus = updateFields.status ?? existing.status;
       if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus))) return;
-      // Closing expires pending interactions, which resolves them. That needs a run.
-      if (
-        isRunlessAgent(req) &&
-        !["done", "cancelled"].includes(existing.status) &&
-        (await issueThreadInteractionsSvc.hasPendingInteractionsExpiredByClose({ ...existing, status: nextStatus }))
-      ) {
-        throw conflict("Closing this issue would expire a pending interaction. Resolve it first, or close the issue from a heartbeat run.", {
-          code: "pending_interaction_run_required",
-        });
-      }
       if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
         throw unprocessable("unblockDescriptor requires blocked status");
       }
@@ -15869,7 +15916,8 @@ export function issueRoutes(
         Boolean(decision) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
-        reviewPolicySensitiveMutationRequested;
+        reviewPolicySensitiveMutationRequested ||
+        isRunlessIssueWriter(req);
       const scopedPatchRun =
         typeof actor.runId === "string" && actor.runId.trim().length > 0
           ? {
@@ -15915,6 +15963,7 @@ export function issueRoutes(
               await runBeforeScopedHeartbeatWrite();
               await lockScopedHeartbeatRun(tx, scopedPatchRun);
             }
+            await assertRunlessWorkflowChangeAllowed(req, existing, tx);
             if (agentCommentUpdate) await assertAgentInteraction(tx, {
               companyId: existing.companyId, actorAgentId: actor.agentId,
               operation: "comment", issueId: id, texts: [commentBody], lock: true,
@@ -19780,7 +19829,7 @@ export function issueRoutes(
         !(await assertAgentMayLeaveBlocked(req, res, issue, "todo"))
       )
         return;
-      assertRunForAgentAttachments(req);
+      assertRunlessWriteFields(req, RUNLESS_COMMENT_FIELDS);
       if (
         !(await assertCrossIssueInfluenceWithinRunCap(
           req,
@@ -19965,7 +20014,9 @@ export function issueRoutes(
       let comment: Awaited<ReturnType<typeof svc.addComment>>;
       let fastResponseEnqueued = false;
       if (shouldAutoApproveReviewComment) {
-        assertRunForReviewDecision(req);
+        if (isRunlessIssueWriter(req)) {
+          throw forbidden("Agent review decisions require a heartbeat run", { code: "review_decision_run_required" });
+        }
         const transition = applyIssueExecutionPolicyTransition({
           issue: currentIssue,
           policy: currentExecutionPolicy,

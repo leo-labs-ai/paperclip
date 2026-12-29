@@ -124,10 +124,11 @@ for it with the scope `{ "kind": "standard", "runlessIssueWrites": true }`
 and update issues without a run, at most 60 times an hour. Each attempt is
 recorded with the agent, the key and the responsible user. A request that names one
 of the agent's own runs follows the per-run rules above instead. All other access
-checks still apply. These still require a run: resolving an issue-thread
-interaction, closing an issue while that would expire a pending interaction,
-making a review decision, changing the execution policy, and attaching files to a
-comment.
+checks still apply. Without a run, the key may send only a comment body, and only
+these update fields: title, description, priority, labels, blockers, comment,
+status and assignee. It cannot change the status or assignee of an issue that is
+in review, has a review or execution policy, or has a pending interaction or
+approval. It also cannot resolve an interaction or record a review decision.
 
 Assignee self-comments do not
 wake the assignee, and a non-assignee comment cannot mint a mention grant.
