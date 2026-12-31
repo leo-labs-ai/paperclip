@@ -53,6 +53,7 @@ import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
 import { confirmNativeControllerStopped, NATIVE_CONTROLLER_HOST_UNVERIFIED } from "../services/native-runtime/native-controller-host-recovery.js";
+import { isOwnerDispositionRepairHandBack, ownerDispositionHandBackWakeContext } from "../services/recovery/disposition-repair.js";
 import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/owner-gone-attestation.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
@@ -10582,18 +10583,25 @@ export function issueRoutes(
         // Retrying an exhausted disposition repair is an explicit retry of the
         // recorded owner, never permission to reopen a stopped/completed task or
         // silently retry a new assignee from an old notice. All admission gates
-        // below still apply, even for a board operator.
+        // below still apply, even for a board operator. While attempts remain,
+        // the repair belongs to the assigned agent, which may hand it back.
+        const ownerHandBack = isOwnerDispositionRepairHandBack({
+          action: activeRecoveryAction,
+          issue: lockedIssue,
+          actorAgentId: req.actor.type === "agent" ? req.actor.agentId ?? null : null,
+        });
         if (
           outcome === "restored" &&
           sourceIssueStatus === "todo" &&
           (activeRecoveryAction.kind === "deliberate_wait_without_target" || workspaceBaseRef || workspaceRetry)
         ) {
           if (
-            lockedIssue.status !== "blocked" ||
-            activeRecoveryAction.ownerType !== "board" ||
-            (!workspaceBaseRef && !workspaceRetry && activeRecoveryAction.wakePolicy?.type !== "board_escalation") ||
-            !activeRecoveryAction.returnOwnerAgentId ||
-            lockedIssue.assigneeAgentId !== activeRecoveryAction.returnOwnerAgentId
+            !ownerHandBack &&
+            (lockedIssue.status !== "blocked" ||
+              activeRecoveryAction.ownerType !== "board" ||
+              (!workspaceBaseRef && !workspaceRetry && activeRecoveryAction.wakePolicy?.type !== "board_escalation") ||
+              !activeRecoveryAction.returnOwnerAgentId ||
+              lockedIssue.assigneeAgentId !== activeRecoveryAction.returnOwnerAgentId)
           ) {
             throw conflict(
               "This recovery notice no longer matches the task. Refresh the task before choosing its next step.",
@@ -10909,7 +10917,14 @@ export function issueRoutes(
         );
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
-        return { issue, recoveryAction, chatRetry };
+        return {
+          issue,
+          recoveryAction,
+          chatRetry,
+          handBackWakeContext: ownerHandBack && outcome === "restored" && sourceIssueStatus === "todo"
+            ? ownerDispositionHandBackWakeContext(activeRecoveryAction)
+            : null,
+        };
       });
       if (result.replayed) {
         res.json({
@@ -11008,6 +11023,7 @@ export function issueRoutes(
               wakeReason: "issue_recovery_action_restored",
               source: "issue.recovery_action_resolution",
               recoveryActionId: result.recoveryAction.id,
+              ...result.handBackWakeContext,
             },
           });
         } catch (err) {

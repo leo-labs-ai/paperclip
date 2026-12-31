@@ -2864,6 +2864,79 @@ describe("agent issue mutation checkout ownership", () => {
     });
   });
 
+  describe("handing back an open disposition repair", () => {
+    const handBack = { actionId: recoveryActionId, outcome: "restored", sourceIssueStatus: "todo" };
+    function seedRepair(issue: Record<string, unknown> = {}, action: Record<string, unknown> = {}) {
+      const source = makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId, executionRunId: ownerRunId, ...issue });
+      mockIssueService.getById.mockResolvedValue(source);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...source, ...patch }));
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+        id: recoveryActionId, status: "active", kind: "deliberate_wait_without_target",
+        ownerType: "agent", ownerAgentId, returnOwnerAgentId: ownerAgentId,
+        fingerprint: "legacy_disposition:v1:episode", attemptCount: 1,
+        wakePolicy: { type: "bounded_owner_disposition_repair", attempt: 1, maxAttempts: 2 }, ...action,
+      });
+    }
+    const send = async (actor: Record<string, unknown>) => request(await createApp(actor))
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`).send(handBack);
+    const expectUnchanged = () => {
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueRecoveryActionService.resolveActiveForIssue).not.toHaveBeenCalled();
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    };
+
+    it("lets the assigned agent continue on the attempts it already spent", async () => {
+      seedRepair();
+      const res = await send(ownerActor());
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining({ status: "todo" }), expect.anything(), expect.anything());
+      expect(mockIssueRecoveryActionService.resolveActiveForIssue).toHaveBeenCalledTimes(1);
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(ownerAgentId, expect.objectContaining({
+        reason: "issue_recovery_action_restored",
+        contextSnapshot: expect.objectContaining({
+          dispositionRepairFingerprint: "legacy_disposition:v1:episode", dispositionRepairAttempt: 1,
+        }),
+      }));
+    });
+
+    it.each(["done", "cancelled", "backlog", "blocked"])("rejects a hand-back of a %s task", async status => {
+      seedRepair({ status, executionRunId: null });
+      const res = await send(ownerActor());
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details?.code).toBe("disposition_recovery_retry_stale");
+      expectUnchanged();
+    });
+
+    it("rejects a board retry while the agent still owns the repair", async () => {
+      seedRepair({ executionRunId: null });
+      const res = await send(boardActor());
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details?.code).toBe("disposition_recovery_retry_stale");
+      expectUnchanged();
+    });
+
+    it("rejects an agent hand-back after the repair moved to the board", async () => {
+      seedRepair({}, { ownerType: "board", ownerAgentId: null, wakePolicy: { type: "board_escalation" } });
+      const res = await send(ownerActor());
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details?.code).toBe("disposition_recovery_retry_stale");
+      expectUnchanged();
+    });
+
+    it.each(["budget", "approval", "pause", "run", "blocker", "pausedAgent"])("keeps the %s gate authoritative for an agent hand-back", async gate => {
+      seedRepair(gate === "run" ? { executionRunId: "99999999-9999-4999-8999-999999999999" } : {});
+      if (gate === "budget") mockBudgetService.getInvocationBlock.mockResolvedValue({ scope: "agent", reason: "hard_limit_reached" });
+      if (gate === "approval") mockIssueApprovalService.listApprovalsForIssue.mockResolvedValue([{ status: "pending" }]);
+      if (gate === "pause") mockIssueTreeControlService.getActivePauseHoldGate.mockResolvedValue({ holdId: "hold", mode: "pause" });
+      if (gate === "blocker") mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+      if (gate === "pausedAgent") mockAgentService.getById.mockResolvedValue({ ...makeAgent(ownerAgentId), status: "paused" });
+      const res = await send(ownerActor());
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expectUnchanged();
+    });
+  });
+
   it.each(["done", "in_review"])(
     "keeps non-retry %s recovery resolution available for chat tasks",
     async (sourceIssueStatus) => {

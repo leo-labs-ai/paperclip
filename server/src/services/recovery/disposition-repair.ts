@@ -6,6 +6,7 @@ import {
   approvals,
   heartbeatRuns,
   issueApprovals,
+  issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
   issueWorkProducts,
@@ -84,6 +85,48 @@ export function dispositionRepairDelayMs(attempt: number, fingerprint: string) {
     DISPOSITION_REPAIR_BASE_DELAYS_MS,
     "disposition repair",
   );
+}
+
+type OwnerDispositionRepairAction = Pick<
+  typeof issueRecoveryActions.$inferSelect,
+  "kind" | "ownerType" | "ownerAgentId" | "returnOwnerAgentId" | "wakePolicy" | "attemptCount" | "fingerprint"
+>;
+
+/**
+ * True when the assigned agent hands its own open disposition repair back so
+ * the unfinished task can continue. Until its attempts run out, the repair
+ * belongs to that agent, not to the board, so the escalated-notice rules do not
+ * describe it. A task that already left `in_progress` has a recorded next step,
+ * so a hand-back of that task is stale.
+ */
+export function isOwnerDispositionRepairHandBack(input: {
+  action: OwnerDispositionRepairAction;
+  issue: Pick<DispositionRepairIssue, "status" | "assigneeAgentId">;
+  actorAgentId: string | null;
+}) {
+  const { action, issue, actorAgentId } = input;
+  return Boolean(actorAgentId)
+    && action.kind === "deliberate_wait_without_target"
+    && action.ownerType === "agent"
+    && action.wakePolicy?.type === "bounded_owner_disposition_repair"
+    && action.ownerAgentId === actorAgentId
+    && action.returnOwnerAgentId === actorAgentId
+    && issue.assigneeAgentId === actorAgentId
+    && issue.status === "in_progress";
+}
+
+/**
+ * The next run after a hand-back stays on the attempts this repair already
+ * spent. Without them, every hand-back would grant a new repair budget and an
+ * agent that never records a next step could run without end.
+ */
+export function ownerDispositionHandBackWakeContext(
+  action: Pick<OwnerDispositionRepairAction, "attemptCount" | "fingerprint">,
+) {
+  return {
+    dispositionRepairFingerprint: action.fingerprint,
+    dispositionRepairAttempt: action.attemptCount,
+  };
 }
 
 type DurableWaitingFacts = {
