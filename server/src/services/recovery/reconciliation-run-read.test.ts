@@ -104,4 +104,27 @@ describe.skipIf(!support.supported)("reconciliation source PostgreSQL reads", ()
         evidence: expect.objectContaining({ runId: f.full.id, attempt: 3 }) })]);
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
   });
+
+  it("drops large stdout and stderr from resultJson while preserving control fields and stored history", async () => {
+    const bulk = randomBytes(128 * 1024).toString("base64");
+    const f = await fixture({
+      runtimeMode: "legacy",
+      status: "failed",
+      errorCode: "process_lost",
+      resultJson: {
+        stdout: bulk,
+        stderr: bulk,
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        futureOutput: { retained: true },
+      },
+    });
+    expect(f.selected.resultJson).toEqual({
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      futureOutput: { retained: true },
+    });
+    expect(Buffer.byteLength(JSON.stringify(f.selected.resultJson))).toBeLessThan(4096);
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, f.selected))
+      .toBe(await legacyExecutionNeedsReconciliationWithEvidence(db, f.full));
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.full.id)))[0]).toEqual(f.full);
+  });
 });

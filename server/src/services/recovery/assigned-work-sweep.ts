@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import {
   activityLog,
   agentTaskSessions,
@@ -22,7 +22,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "../activ
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
-import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { continuationRunContextColumn, continuationRunProviderProfileColumn } from "../continuation-cause.js";
 import { issueService } from "../issues.js";
 import { legacyControllerOwnerStamp } from "../legacy-controller-lease.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type LocalOwnerStamp } from "../owner-proof.js";
@@ -284,7 +284,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .groupBy(issueRelations.relatedIssueId),
     ]);
 
-    const [resolvedBlockerRows, childRows, actionMap, agentRows, companyRows] = await Promise.all([
+    const [resolvedBlockerRows, childRows, activeActionRows, agentRows, companyRows] = await Promise.all([
       database.select({ issueId: issueRelations.relatedIssueId,
         at: sql<string | null>`max(coalesce(${issues.completedAt}, ${issues.cancelledAt}))` }).from(issueRelations)
         .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
@@ -294,10 +294,34 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       database.select({ parentId: issues.parentId, count: sql<number>`count(*)::int` }).from(issues)
         .where(and(eq(issues.companyId, companyId), inArray(issues.parentId, ids), sql`${issues.status} not in ('done', 'cancelled')`,
           isNull(issues.hiddenAt))).groupBy(issues.parentId),
-      issueRecoveryActionService(database).listActiveForIssues(companyId, ids),
-      agentIds.length ? database.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
+      database.selectDistinctOn([issueRecoveryActions.sourceIssueId], {
+        id: issueRecoveryActions.id,
+        sourceIssueId: issueRecoveryActions.sourceIssueId,
+        kind: issueRecoveryActions.kind,
+        cause: issueRecoveryActions.cause,
+        ownerType: issueRecoveryActions.ownerType,
+        latestRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'latestRunId'`,
+      }).from(issueRecoveryActions)
+        .where(and(
+          eq(issueRecoveryActions.companyId, companyId),
+          inArray(issueRecoveryActions.sourceIssueId, [...new Set(ids)]),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        ))
+        .orderBy(asc(issueRecoveryActions.sourceIssueId), desc(issueRecoveryActions.updatedAt)),
+      agentIds.length ? database.select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        reportsTo: agents.reportsTo,
+        status: agents.status,
+        updatedAt: agents.updatedAt,
+        pauseReason: agents.pauseReason,
+        lifecycleState: agents.lifecycleState,
+        lifecycleHolds: agents.lifecycleHolds,
+      }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
       database.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
     ]);
+    const actionMap = new Map(activeActionRows.map(row => [row.sourceIssueId, row]));
 
     const [onboardingRows, blockActivity, interruptions, savedWorkRows] = await Promise.all([
       database.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids),
@@ -334,18 +358,19 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     ]);
 
     const strandedRunIds = [...actionMap.values()].filter(action => action.kind === STRANDED_KIND && action.ownerType === "board")
-      .map(action => action.evidence?.latestRunId).filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
+      .map(action => action.latestRunId).filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
     const strandedRuns = new Map<string, StrandedHoldRun>((strandedRunIds.length ? await database.select({ id: heartbeatRuns.id,
       agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
       finishedAt: heartbeatRuns.finishedAt, retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-      contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      contextSnapshot: continuationRunContextColumn, runnerProfileJson: continuationRunProviderProfileColumn,
       executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
-    const agentsById = new Map<string, typeof agents.$inferSelect & { invokable: boolean }>();
+    type SweepAgentRow = typeof agentRows[number];
+    const agentsById = new Map<string, SweepAgentRow & { invokable: boolean }>();
     const companyAgents = agentRows.length ? await database.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
       reportsTo: agents.reportsTo, status: agents.status }).from(agents).where(eq(agents.companyId, companyId)) : [];
-    for (const agent of agentRows as Array<typeof agents.$inferSelect>) {
+    for (const agent of agentRows) {
       // An agent still being set up, or held by a lifecycle hold, takes no work
       // yet; its setup or release is the next move, not a continuation.
       const ready = !isAgentAwaitingSetup(agent) && (agent.lifecycleHolds ?? []).length === 0;
@@ -473,7 +498,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         activeRecoveryAction: action ? { id: action.id, cause: action.cause, ownerType: action.ownerType,
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
           continuedBySweep: strandedHoldContinuesAutomatically(action,
-            strandedRuns.get(String(action.evidence?.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,
+            strandedRuns.get(String(action.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,
         agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt } : null,
         companyPaused: company?.status === "paused",
         pauseHold,

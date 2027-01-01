@@ -1528,7 +1528,12 @@ async function startServerWithDatabaseTeardown(
       dryRun: config.skillVersionRetentionDryRun,
       keepNewest: config.skillVersionRetentionKeepNewest,
       graceMs: config.skillVersionRetentionGraceMinutes * 60 * 1000,
-    }), () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby())
+    }), () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), {
+      // Stagger initial cache discovery between heartbeatResultRetention (60s)
+      // and runLogArchive (120s) so it does not collide with startup recovery
+      // passes and initial API traffic.
+      bootDelayMs: 90_000,
+    })
     : null;
   if (skillVersionRetentionWorker) trackHeartbeatSchedulerWork(skillVersionRetentionWorker.ready);
   const workspaceRecoveryWork = registerWorkspaceRecoveryWork(db, deliveryWork, workspaceRecoveryRuntime,

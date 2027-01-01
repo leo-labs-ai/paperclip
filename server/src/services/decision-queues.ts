@@ -1,6 +1,6 @@
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -19,6 +19,7 @@ import {
   issues,
   joinRequests,
 } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import type {
   AttentionItem,
   AttentionSourceKind,
@@ -31,9 +32,20 @@ import { notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import {
   authorizationService,
+  issueReadSqlCondition,
   type AuthorizationActor,
   type AuthorizationResource,
 } from "./authorization.js";
+
+const QUERY_CHUNK_SIZE = 500;
+
+function chunkItems<T>(values: readonly T[], size = QUERY_CHUNK_SIZE): T[][] {
+  const out: T[][] = [];
+  for (let offset = 0; offset < values.length; offset += size) {
+    out.push(values.slice(offset, offset + size));
+  }
+  return out;
+}
 
 export type DecisionMutationActor = {
   actorType: "agent" | "user" | "system";
@@ -402,16 +414,18 @@ async function resolveSourcesBatch(
   const approvalIds = [...(idsByKind.get("approval") ?? [])];
   if (approvalIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({ id: approvals.id, issueId: issueApprovals.issueId })
-        .from(approvals)
-        .leftJoin(issueApprovals, and(
-          eq(issueApprovals.companyId, companyId),
-          eq(issueApprovals.approvalId, approvals.id),
-        ))
-        .where(and(eq(approvals.companyId, companyId), inArray(approvals.id, approvalIds)));
-      for (const row of rows) {
-        const key = keyOf("approval", row.id);
-        if (!result.has(key)) result.set(key, { exists: true, issueId: row.issueId ?? null });
+      for (const batch of chunkItems(approvalIds)) {
+        const rows = await db.select({ id: approvals.id, issueId: issueApprovals.issueId })
+          .from(approvals)
+          .leftJoin(issueApprovals, and(
+            eq(issueApprovals.companyId, companyId),
+            eq(issueApprovals.approvalId, approvals.id),
+          ))
+          .where(and(eq(approvals.companyId, companyId), inArray(approvals.id, batch)));
+        for (const row of rows) {
+          const key = keyOf("approval", row.id);
+          if (!result.has(key)) result.set(key, { exists: true, issueId: row.issueId ?? null });
+        }
       }
     })());
   }
@@ -419,30 +433,36 @@ async function resolveSourcesBatch(
   const decisionIds = [...(idsByKind.get("decision") ?? [])];
   if (decisionIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({ id: decisions.id, issueId: decisions.originIssueId })
-        .from(decisions)
-        .where(and(eq(decisions.companyId, companyId), inArray(decisions.id, decisionIds)));
-      for (const row of rows) result.set(keyOf("decision", row.id), { exists: true, issueId: row.issueId ?? null });
+      for (const batch of chunkItems(decisionIds)) {
+        const rows = await db.select({ id: decisions.id, issueId: decisions.originIssueId })
+          .from(decisions)
+          .where(and(eq(decisions.companyId, companyId), inArray(decisions.id, batch)));
+        for (const row of rows) result.set(keyOf("decision", row.id), { exists: true, issueId: row.issueId ?? null });
+      }
     })());
   }
 
   const interactionIds = [...(idsByKind.get("issue_thread_interaction") ?? [])];
   if (interactionIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({ id: issueThreadInteractions.id, issueId: issueThreadInteractions.issueId })
-        .from(issueThreadInteractions)
-        .where(and(eq(issueThreadInteractions.companyId, companyId), inArray(issueThreadInteractions.id, interactionIds)));
-      for (const row of rows) result.set(keyOf("issue_thread_interaction", row.id), { exists: true, issueId: row.issueId ?? null });
+      for (const batch of chunkItems(interactionIds)) {
+        const rows = await db.select({ id: issueThreadInteractions.id, issueId: issueThreadInteractions.issueId })
+          .from(issueThreadInteractions)
+          .where(and(eq(issueThreadInteractions.companyId, companyId), inArray(issueThreadInteractions.id, batch)));
+        for (const row of rows) result.set(keyOf("issue_thread_interaction", row.id), { exists: true, issueId: row.issueId ?? null });
+      }
     })());
   }
 
   const recoveryIds = [...(idsByKind.get("recovery_action") ?? [])];
   if (recoveryIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({ id: issueRecoveryActions.id, issueId: issueRecoveryActions.sourceIssueId })
-        .from(issueRecoveryActions)
-        .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, recoveryIds)));
-      for (const row of rows) result.set(keyOf("recovery_action", row.id), { exists: true, issueId: row.issueId ?? null });
+      for (const batch of chunkItems(recoveryIds)) {
+        const rows = await db.select({ id: issueRecoveryActions.id, issueId: issueRecoveryActions.sourceIssueId })
+          .from(issueRecoveryActions)
+          .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, batch)));
+        for (const row of rows) result.set(keyOf("recovery_action", row.id), { exists: true, issueId: row.issueId ?? null });
+      }
     })());
   }
 
@@ -450,10 +470,13 @@ async function resolveSourcesBatch(
   const directIssueIds = [...new Set(issueKinds.flatMap((kind) => [...(idsByKind.get(kind) ?? [])]))];
   if (directIssueIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({ id: issues.id })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), inArray(issues.id, directIssueIds), isNull(issues.hiddenAt)));
-      const found = new Set(rows.map((row) => row.id));
+      const found = new Set<string>();
+      for (const batch of chunkItems(directIssueIds)) {
+        const rows = await db.select({ id: issues.id })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), inArray(issues.id, batch), isNull(issues.hiddenAt)));
+        for (const row of rows) found.add(row.id);
+      }
       for (const kind of issueKinds) {
         for (const id of idsByKind.get(kind) ?? []) {
           if (found.has(id)) result.set(keyOf(kind, id), { exists: true, issueId: id });
@@ -465,15 +488,18 @@ async function resolveSourcesBatch(
   const failedRunIds = [...(idsByKind.get("failed_run") ?? [])];
   if (failedRunIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({
-        id: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        issueId: sql<string | null>`coalesce(nullif(${heartbeatRuns.contextSnapshot}->>'issueId', ''), nullif(${heartbeatRuns.contextSnapshot}->>'taskId', ''))`,
-      })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, failedRunIds)));
-      for (const row of rows) {
-        result.set(keyOf("failed_run", row.id), { exists: true, issueId: row.issueId ?? null, ownerAgentId: row.agentId ?? null });
+      for (const batch of chunkItems(failedRunIds)) {
+        const rows = await db.select({
+          id: heartbeatRuns.id,
+          agentId: heartbeatRuns.agentId,
+          issueId: sql<string | null>`coalesce(nullif(${heartbeatRuns.contextSnapshot}->>'issueId', ''), nullif(${heartbeatRuns.contextSnapshot}->>'taskId', ''))`,
+        })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, batch)));
+        for (const row of rows) {
+          const validIssueId = row.issueId && isUuidLike(row.issueId) ? row.issueId : null;
+          result.set(keyOf("failed_run", row.id), { exists: true, issueId: validIssueId, ownerAgentId: row.agentId ?? null });
+        }
       }
     })());
   }
@@ -481,30 +507,36 @@ async function resolveSourcesBatch(
   const agentErrorIds = [...(idsByKind.get("agent_error_alert") ?? [])];
   if (agentErrorIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({ id: agents.id })
-        .from(agents)
-        .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentErrorIds)));
-      for (const row of rows) result.set(keyOf("agent_error_alert", row.id), { exists: true, issueId: null, agentId: row.id });
+      for (const batch of chunkItems(agentErrorIds)) {
+        const rows = await db.select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), inArray(agents.id, batch)));
+        for (const row of rows) result.set(keyOf("agent_error_alert", row.id), { exists: true, issueId: null, agentId: row.id });
+      }
     })());
   }
 
   const joinIds = [...(idsByKind.get("join_request") ?? [])];
   if (joinIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({ id: joinRequests.id })
-        .from(joinRequests)
-        .where(and(eq(joinRequests.companyId, companyId), inArray(joinRequests.id, joinIds)));
-      for (const row of rows) result.set(keyOf("join_request", row.id), { exists: true, issueId: null });
+      for (const batch of chunkItems(joinIds)) {
+        const rows = await db.select({ id: joinRequests.id })
+          .from(joinRequests)
+          .where(and(eq(joinRequests.companyId, companyId), inArray(joinRequests.id, batch)));
+        for (const row of rows) result.set(keyOf("join_request", row.id), { exists: true, issueId: null });
+      }
     })());
   }
 
   const budgetIds = [...(idsByKind.get("budget_alert") ?? [])];
   if (budgetIds.length > 0) {
     tasks.push((async () => {
-      const rows = await db.select({ id: budgetIncidents.id })
-        .from(budgetIncidents)
-        .where(and(eq(budgetIncidents.companyId, companyId), inArray(budgetIncidents.id, budgetIds)));
-      for (const row of rows) result.set(keyOf("budget_alert", row.id), { exists: true, issueId: null });
+      for (const batch of chunkItems(budgetIds)) {
+        const rows = await db.select({ id: budgetIncidents.id })
+          .from(budgetIncidents)
+          .where(and(eq(budgetIncidents.companyId, companyId), inArray(budgetIncidents.id, batch)));
+        for (const row of rows) result.set(keyOf("budget_alert", row.id), { exists: true, issueId: null });
+      }
     })());
   }
 
@@ -532,33 +564,62 @@ async function readableDecisionSourceKeys(
   )];
   const readableIssueIds = new Set<string>();
   if (issueIds.length > 0) {
-    const issueResources: Array<Extract<AuthorizationResource, { type: "issue" }>> = [];
-    for (let offset = 0; offset < issueIds.length; offset += 500) {
-      const rows = await db
-        .select({
-          issueId: issues.id,
-          companyId: issues.companyId,
-          projectId: issues.projectId,
-          parentIssueId: issues.parentId,
-          assigneeAgentId: issues.assigneeAgentId,
-          assigneeUserId: issues.assigneeUserId,
-          originKind: issues.originKind,
-          originId: issues.originId,
-          status: issues.status,
-        })
-        .from(issues)
-        .where(and(
-          eq(issues.companyId, companyId),
-          inArray(issues.id, issueIds.slice(offset, offset + 500)),
-          isNull(issues.hiddenAt),
-        ));
-      for (const row of rows) issueResources.push({ type: "issue", ...row });
-    }
-    if (issueResources.length > 0) {
-      const decisionsList = await authz.decideReads(actor, issueResources);
-      for (let index = 0; index < issueResources.length; index++) {
-        const issueId = issueResources[index]?.issueId;
-        if (decisionsList[index]?.allowed && issueId) readableIssueIds.add(issueId);
+    const useBoardSqlFastPath =
+      actor.type === "board" &&
+      actor.source !== "mcp_oauth" &&
+      !actor.authorizingUserId &&
+      !(actor.ignoreInstanceAdmin && actor.isInstanceAdmin);
+    if (useBoardSqlFastPath) {
+      const companyIssueRead = await authz.decide({
+        actor,
+        action: "issue:read",
+        resource: { type: "issue", companyId },
+      });
+      if (companyIssueRead.allowed) {
+        const readCondition = await issueReadSqlCondition(db, actor);
+        for (const batch of chunkItems(issueIds)) {
+          const rows = await db
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(
+              eq(issues.companyId, companyId),
+              inArray(issues.id, batch),
+              isNull(issues.hiddenAt),
+              readCondition,
+            ));
+          for (const row of rows) readableIssueIds.add(row.id);
+        }
+      }
+    } else {
+      for (const batch of chunkItems(issueIds)) {
+        const rows = await db
+          .select({
+            issueId: issues.id,
+            companyId: issues.companyId,
+            projectId: issues.projectId,
+            parentIssueId: issues.parentId,
+            assigneeAgentId: issues.assigneeAgentId,
+            assigneeUserId: issues.assigneeUserId,
+            originKind: issues.originKind,
+            originId: issues.originId,
+            status: issues.status,
+          })
+          .from(issues)
+          .where(and(
+            eq(issues.companyId, companyId),
+            inArray(issues.id, batch),
+            isNull(issues.hiddenAt),
+          ));
+        if (rows.length === 0) continue;
+        const chunkResources: Array<Extract<AuthorizationResource, { type: "issue" }>> = rows.map((row) => ({
+          type: "issue",
+          ...row,
+        }));
+        const decisionsList = await authz.decideReads(actor, chunkResources);
+        for (let index = 0; index < chunkResources.length; index++) {
+          const issueId = chunkResources[index]?.issueId;
+          if (decisionsList[index]?.allowed && issueId) readableIssueIds.add(issueId);
+        }
       }
     }
   }
@@ -570,8 +631,8 @@ async function readableDecisionSourceKeys(
       .filter((id): id is string => Boolean(id)),
   )];
   const readableAgentIds = new Set<string>();
-  if (agentAlertIds.length > 0) {
-    await Promise.all(agentAlertIds.map(async (agentId) => {
+  for (const batch of chunkItems(agentAlertIds, 20)) {
+    await Promise.all(batch.map(async (agentId) => {
       const decision = await authz.decide({
         actor,
         action: "agent:read",
@@ -636,25 +697,40 @@ async function readableDecisionSourceKeys(
   async function materializeSeedSources(companyId: string, items: DecisionQueueSeedSource[]) {
     if (items.length === 0) return;
     const issueIds = [...new Set(items.map(item => item.issueId).filter((id): id is string => Boolean(id)))];
-    const prIssueIds = new Set(issueIds.length === 0 ? [] : await db
-      .select({ issueId: issueWorkProducts.issueId })
-      .from(issueWorkProducts)
-      .where(and(
-        pullRequestSeedProductCondition(companyId),
-        inArray(issueWorkProducts.issueId, issueIds),
-      )).then((rows) => rows.map((row) => row.issueId)));
+    const prIssueIds = new Set<string>();
+    for (const batch of chunkItems(issueIds)) {
+      const rows = await db
+        .select({ issueId: issueWorkProducts.issueId })
+        .from(issueWorkProducts)
+        .where(and(
+          pullRequestSeedProductCondition(companyId),
+          inArray(issueWorkProducts.issueId, batch),
+        ));
+      for (const row of rows) prIssueIds.add(row.issueId);
+    }
 
     const matches = new Map<string, DecisionQueueSeedSource[]>();
+    const seenByQueue = new Map<string, Set<string>>();
+    const addMatch = (queueKey: string, item: DecisionQueueSeedSource) => {
+      let seen = seenByQueue.get(queueKey);
+      if (!seen) {
+        seen = new Set<string>();
+        seenByQueue.set(queueKey, seen);
+      }
+      const dedupeKey = `${item.sourceKind}:${item.sourceId}`;
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+      let list = matches.get(queueKey);
+      if (!list) {
+        list = [];
+        matches.set(queueKey, list);
+      }
+      list.push(item);
+    };
     for (const item of items) {
-      if (prIssueIds.has(item.issueId ?? "")) {
-        matches.set("prs", [...(matches.get("prs") ?? []), item]);
-      }
-      if (item.sourceKind === "issue_thread_interaction" && item.isPlanTarget === true) {
-        matches.set("plans", [...(matches.get("plans") ?? []), item]);
-      }
-      if (item.sourceKind === "issue_thread_interaction" && item.interactionKind === "ask_user_questions") {
-        matches.set("questions", [...(matches.get("questions") ?? []), item]);
-      }
+      if (prIssueIds.has(item.issueId ?? "")) addMatch("prs", item);
+      if (item.sourceKind === "issue_thread_interaction" && item.isPlanTarget === true) addMatch("plans", item);
+      if (item.sourceKind === "issue_thread_interaction" && item.interactionKind === "ask_user_questions") addMatch("questions", item);
     }
 
     const activeSeeds = DECISION_QUEUE_SEEDS.filter((seed) => (matches.get(seed.key)?.length ?? 0) > 0);
@@ -831,31 +907,39 @@ async function readableDecisionSourceKeys(
     },
 
     list: async (companyId: string, authActor: AuthorizationActor) => {
-      const [rows, allItems] = await Promise.all([
-        db.select().from(decisionQueues)
-          .where(eq(decisionQueues.companyId, companyId))
-          .orderBy(desc(decisionQueues.updatedAt), desc(decisionQueues.id)),
-        db.select({
+      const rows = await db.select().from(decisionQueues)
+        .where(eq(decisionQueues.companyId, companyId))
+        .orderBy(desc(decisionQueues.updatedAt), desc(decisionQueues.id));
+      if (rows.length === 0) return [];
+      const countsByQueueId = new Map<string, number>();
+      let cursor: string | null = null;
+      for (;;) {
+        const batch = await db.select({
+          id: decisionQueueItems.id,
           queueId: decisionQueueItems.queueId,
           sourceKind: decisionQueueItems.sourceKind,
           sourceId: decisionQueueItems.sourceId,
         })
           .from(decisionQueueItems)
-          .where(eq(decisionQueueItems.companyId, companyId)),
-      ]);
-      if (rows.length === 0) return [];
-      const readable = allItems.length > 0
-        ? await readableDecisionSourceKeys(
+          .where(and(
+            eq(decisionQueueItems.companyId, companyId),
+            cursor ? gt(decisionQueueItems.id, cursor) : undefined,
+          ))
+          .orderBy(asc(decisionQueueItems.id))
+          .limit(QUERY_CHUNK_SIZE);
+        if (batch.length === 0) break;
+        const readable = await readableDecisionSourceKeys(
           db,
           authActor,
           companyId,
-          allItems.map((item) => ({ sourceKind: item.sourceKind as AttentionSourceKind, sourceId: item.sourceId })),
-        )
-        : new Set<string>();
-      const countsByQueueId = new Map<string, number>();
-      for (const item of allItems) {
-        if (!readable.has(`${item.sourceKind}:${item.sourceId}`)) continue;
-        countsByQueueId.set(item.queueId, (countsByQueueId.get(item.queueId) ?? 0) + 1);
+          batch.map((item) => ({ sourceKind: item.sourceKind as AttentionSourceKind, sourceId: item.sourceId })),
+        );
+        for (const item of batch) {
+          if (!readable.has(`${item.sourceKind}:${item.sourceId}`)) continue;
+          countsByQueueId.set(item.queueId, (countsByQueueId.get(item.queueId) ?? 0) + 1);
+        }
+        if (batch.length < QUERY_CHUNK_SIZE) break;
+        cursor = batch[batch.length - 1]!.id;
       }
       return rows.map((row) => toQueue(row, countsByQueueId.get(row.id) ?? 0));
     },

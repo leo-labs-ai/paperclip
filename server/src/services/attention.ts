@@ -2085,7 +2085,20 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       }
 
       const recoveryRows = await db
-        .select()
+        .select({
+          id: issueRecoveryActions.id,
+          kind: issueRecoveryActions.kind,
+          status: issueRecoveryActions.status,
+          ownerType: issueRecoveryActions.ownerType,
+          ownerUserId: issueRecoveryActions.ownerUserId,
+          sourceIssueId: issueRecoveryActions.sourceIssueId,
+          recoveryIssueId: issueRecoveryActions.recoveryIssueId,
+          cause: issueRecoveryActions.cause,
+          fingerprint: issueRecoveryActions.fingerprint,
+          nextAction: issueRecoveryActions.nextAction,
+          createdAt: issueRecoveryActions.createdAt,
+          updatedAt: issueRecoveryActions.updatedAt,
+        })
         .from(issueRecoveryActions)
         .where(and(
           eq(issueRecoveryActions.companyId, companyId),

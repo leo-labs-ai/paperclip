@@ -14,6 +14,7 @@ export function registerSkillVersionRetentionWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   service: RetentionService,
   canRun: () => boolean,
+  options?: { bootDelayMs?: number },
 ) {
   const root = path.resolve(resolvePaperclipInstanceRoot(), "skills");
   const dirty = new Set<string>();
@@ -26,8 +27,11 @@ export function registerSkillVersionRetentionWork(
     for (const at of cacheChanges.get(id)?.values() ?? []) next = Math.min(next, at);
     return next;
   };
+  const bootDelayMs = Math.max(0, options?.bootDelayMs ?? 0);
   let discoveryAfter = 0, discoveryLoading = false, discoveryAgain = false;
-  let discovery: { after?: string; retryAt: number } | null = { retryAt: 0 };
+  let discovery: { after?: string; retryAt: number } | null = {
+    retryAt: bootDelayMs > 0 ? Date.now() + bootDelayMs : 0,
+  };
   let active: ActiveCompany | null = null;
   let continuationAt = 0;
   const readyAt = (id: string) => Math.max(failures.get(id) ?? 0,

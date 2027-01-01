@@ -234,7 +234,12 @@ export function skillVersionRetentionService(db: Db, defaults: SkillVersionPrune
         for (const row of await db.select({ id: ranked.id }).from(ranked).where(lte(ranked.rank, keepNewest))) keep.add(row.id);
       }
     }
-    for (const agent of await db.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.companyId, companyId))) {
+    for (const agent of await db.select({
+      adapterConfig: sql<Record<string, unknown> | null>`case
+        when ${agents.adapterConfig}->'paperclipSkillSync' is null then null
+        else jsonb_build_object('paperclipSkillSync', ${agents.adapterConfig}->'paperclipSkillSync')
+      end`,
+    }).from(agents).where(eq(agents.companyId, companyId))) {
       for (const entry of readPaperclipSkillSyncPreference(agent.adapterConfig ?? {}).desiredSkillEntries) {
         if (entry.versionId) keep.add(entry.versionId);
       }

@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { companySkillVersions, heartbeatRuns,
   nativeRunFinalizations, environmentLeases, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
@@ -126,56 +126,71 @@ export function skillRunNeedsFilesSql() {
 
 // A terminal run can still own provider execution or recovery. Only fully settled
 // runs release their pins; resume preparation reacquires the same cache lock.
+const PROTECTED_VERSIONS_PAGE_SIZE = 25;
+
 export async function protectedVersions(db: Db, companyId: string, targetSkill?: { createdAt: Date }): Promise<{ versions: Set<string> | null; leaseDeadlines: Map<string, number> }> {
-  const rows = await db.select({
-    id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, nativeIssueId: heartbeatRuns.nativeIssueId,
-    status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
-    leaseDeadline: sql<number | null>`case when ${heartbeatRuns.status} in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
-      and ${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.controllerLeaseExpiresAt} > now()
-      then extract(epoch from ${heartbeatRuns.controllerLeaseExpiresAt}) * 1000 end`,
-    pins: sql<unknown>`${heartbeatRuns.contextSnapshot}->'skillVersions'`,
-    // Avoid loading large execution inputs for runs with the modern pin map.
-    legacyInput: sql<unknown>`case when ${heartbeatRuns.runtimeMode} = 'native'
-      and not coalesce(${heartbeatRuns.contextSnapshot} ? 'skillVersions', false)
-      then ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput' end`,
-  })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), skillRunNeedsFilesSql()));
   const versions = new Set<string>();
   const leaseDeadlines = new Map<string, number>();
   const unknown = () => ({ versions: null, leaseDeadlines });
-  for (const { pins, legacyInput, id, agentId, nativeIssueId, leaseDeadline, status, finishedAt } of rows) {
-    const add = (version: string) => {
-      versions.add(version);
-      if (leaseDeadline !== null) leaseDeadlines.set(version, Math.min(leaseDeadlines.get(version) ?? Infinity, Number(leaseDeadline)));
-    };
-    if (legacyInput != null) {
-      // Older native runs captured the complete selection in their immutable
-      // execution input before contextSnapshot.skillVersions was introduced.
-      // Use the recovery parser (including digest validation) and the exact run
-      // binding. Never repair a malformed modern pin map with a different source.
-      try {
-        const input = parseNativeExecutionInput(legacyInput);
-        if (!("runtimeContext" in input) || input.binding.companyId !== companyId
-          || input.binding.runId !== id || input.binding.agentId !== agentId
-          || input.binding.issueId !== nativeIssueId) return unknown();
-        for (const skill of input.runtimeContext.skills) {
-          if (skill.versionId === null) {
-            if (targetSkill && finishedAt && targetSkill.createdAt > finishedAt
-              && ["succeeded", "failed", "timed_out", "cancelled", "interrupted"].includes(status)) continue;
-            return unknown();
+  const runNeedsFiles = skillRunNeedsFilesSql();
+  let cursor: string | null = null;
+  for (;;) {
+    const rows = await db.select({
+      id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, nativeIssueId: heartbeatRuns.nativeIssueId,
+      status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+      leaseDeadline: sql<number | null>`case when ${heartbeatRuns.status} in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+        and ${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.controllerLeaseExpiresAt} > now()
+        then extract(epoch from ${heartbeatRuns.controllerLeaseExpiresAt}) * 1000 end`,
+      pins: sql<unknown>`${heartbeatRuns.contextSnapshot}->'skillVersions'`,
+      // Avoid loading large execution inputs for runs with the modern pin map.
+      legacyInput: sql<unknown>`case when ${heartbeatRuns.runtimeMode} = 'native'
+        and not coalesce(${heartbeatRuns.contextSnapshot} ? 'skillVersions', false)
+        then ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput' end`,
+    })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        runNeedsFiles,
+        cursor ? gt(heartbeatRuns.id, cursor) : undefined,
+      ))
+      .orderBy(asc(heartbeatRuns.id))
+      .limit(PROTECTED_VERSIONS_PAGE_SIZE);
+    for (const { pins, legacyInput, id, agentId, nativeIssueId, leaseDeadline, status, finishedAt } of rows) {
+      const add = (version: string) => {
+        versions.add(version);
+        if (leaseDeadline !== null) leaseDeadlines.set(version, Math.min(leaseDeadlines.get(version) ?? Infinity, Number(leaseDeadline)));
+      };
+      if (legacyInput != null) {
+        // Older native runs captured the complete selection in their immutable
+        // execution input before contextSnapshot.skillVersions was introduced.
+        // Use the recovery parser (including digest validation) and the exact run
+        // binding. Never repair a malformed modern pin map with a different source.
+        try {
+          const input = parseNativeExecutionInput(legacyInput);
+          if (!("runtimeContext" in input) || input.binding.companyId !== companyId
+            || input.binding.runId !== id || input.binding.agentId !== agentId
+            || input.binding.issueId !== nativeIssueId) return unknown();
+          for (const skill of input.runtimeContext.skills) {
+            if (skill.versionId === null) {
+              if (targetSkill && finishedAt && targetSkill.createdAt > finishedAt
+                && ["succeeded", "failed", "timed_out", "cancelled", "interrupted"].includes(status)) continue;
+              return unknown();
+            }
+            if (!uuid.test(skill.versionId)) return unknown();
+            add(skill.versionId);
           }
-          if (!uuid.test(skill.versionId)) return unknown();
-          add(skill.versionId);
-        }
-        continue;
-      } catch { return unknown(); }
+          continue;
+        } catch { return unknown(); }
+      }
+      // Legacy/incomplete preparation is not proof that no skill is in use.
+      if (!pins || typeof pins !== "object" || Array.isArray(pins)) return unknown();
+      for (const version of Object.values(pins)) {
+        if (typeof version !== "string" || !uuid.test(version)) return unknown();
+        add(version);
+      }
     }
-    // Legacy/incomplete preparation is not proof that no skill is in use.
-    if (!pins || typeof pins !== "object" || Array.isArray(pins)) return unknown();
-    for (const version of Object.values(pins)) {
-      if (typeof version !== "string" || !uuid.test(version)) return unknown();
-      add(version);
-    }
+    if (rows.length < PROTECTED_VERSIONS_PAGE_SIZE) break;
+    cursor = rows[rows.length - 1]!.id;
   }
   return { versions, leaseDeadlines };
 }

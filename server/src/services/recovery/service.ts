@@ -18,7 +18,7 @@ import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-err
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
-import { recoveryRunResultColumn } from "./run-result-read.js";
+import { recoveryClassificationResultColumn, recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
@@ -102,7 +102,10 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
-import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import {
+  canContinueRecoveryRunAutomatically,
+  continuationRunProviderProfileColumn,
+} from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -1123,13 +1126,13 @@ export function recoveryService(
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
-        resultJson: recoveryRunResultColumn,
+        resultJson: recoveryClassificationResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
         finishedAt: heartbeatRuns.finishedAt,
         retryOfRunId: heartbeatRuns.retryOfRunId,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-        runnerProfileJson: heartbeatRuns.runnerProfileJson,
+        runnerProfileJson: continuationRunProviderProfileColumn,
         runtimeMode: heartbeatRuns.runtimeMode,
         controllerBootId: heartbeatRuns.controllerBootId,
       })
@@ -1160,7 +1163,8 @@ export function recoveryService(
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
-        resultJson: recoveryRunResultColumn,
+        resultJson: recoveryClassificationResultColumn,
+        runtimeMode: heartbeatRuns.runtimeMode,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
       })
@@ -1189,7 +1193,7 @@ export function recoveryService(
         id: heartbeatRuns.id,
         status: heartbeatRuns.status,
         errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
+        retryReason: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'retryReason'`,
         finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
@@ -1214,8 +1218,7 @@ export function recoveryService(
     let consecutive = 0;
     let latestFinishedAt: Date | null = null;
     for (const row of rows) {
-      const ctx = parseObject(row.contextSnapshot);
-      const retryReason = readNonEmptyString(ctx.retryReason);
+      const retryReason = readNonEmptyString(row.retryReason);
       if (retryReason !== "issue_continuation_needed" && retryReason !== INTERRUPTED_PREPARATION_RETRY_REASON) break;
       if (
         !UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
@@ -2105,7 +2108,8 @@ export function recoveryService(
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
-        resultJson: recoveryRunResultColumn,
+        resultJson: recoveryClassificationResultColumn,
+        runtimeMode: heartbeatRuns.runtimeMode,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
       })
@@ -3673,7 +3677,7 @@ export function recoveryService(
   }
 
   async function latestRecoveryActionRun(
-    action: typeof issueRecoveryActions.$inferSelect,
+    action: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "id">,
   ) {
     return db
       .select()
@@ -3690,7 +3694,7 @@ export function recoveryService(
   }
 
   async function sourceHasNewPathOutsideRecoveryAction(
-    action: typeof issueRecoveryActions.$inferSelect,
+    action: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "sourceIssueId" | "id">,
   ) {
     const [run, wake] = await Promise.all([
       db
@@ -3740,22 +3744,6 @@ export function recoveryService(
     // active recovery action, so this company-scoped sweep reaches it).
     const releasedWriter = await continueTasksAfterWorkspaceWriterReleased(db, deps.enqueueWakeup, { companyId: opts?.companyId })
       .catch(error => { logger.warn({ err: error }, "Released-writer continuation deferred to the next sweep"); return null; });
-    const rows = await db
-      .select({
-        action: issueRecoveryActions,
-        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
-      })
-      .from(issueRecoveryActions)
-      .innerJoin(
-        issues,
-        and(
-          eq(issues.id, issueRecoveryActions.sourceIssueId),
-          eq(issues.companyId, issueRecoveryActions.companyId),
-        ),
-      )
-      .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined));
-
     const result = {
       requeued: 0,
       escalated: 0,
@@ -3763,7 +3751,45 @@ export function recoveryService(
       skipped: 0,
       issueIds: [] as string[],
     };
-    for (const { action, issue } of rows) {
+    const ACTIVE_RECOVERY_ACTION_PAGE_SIZE = 100;
+    let actionCursor: string | null = null;
+    for (;;) {
+      const rows = await db
+        .select({
+          action: {
+            id: issueRecoveryActions.id,
+            companyId: issueRecoveryActions.companyId,
+            sourceIssueId: issueRecoveryActions.sourceIssueId,
+            cause: issueRecoveryActions.cause,
+            fingerprint: issueRecoveryActions.fingerprint,
+            ownerType: issueRecoveryActions.ownerType,
+            wakePolicy: issueRecoveryActions.wakePolicy,
+            attemptCount: issueRecoveryActions.attemptCount,
+            evidence: sql<Record<string, unknown>>`jsonb_build_object(
+              'runId', ${issueRecoveryActions.evidence}->'runId',
+              'systemRecovery', jsonb_build_object('state', ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}')
+            )`,
+          },
+          issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
+        })
+        .from(issueRecoveryActions)
+        .innerJoin(
+          issues,
+          and(
+            eq(issues.id, issueRecoveryActions.sourceIssueId),
+            eq(issues.companyId, issueRecoveryActions.companyId),
+          ),
+        )
+        .where(and(
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined,
+          actionCursor ? gt(issueRecoveryActions.id, actionCursor) : undefined,
+        ))
+        .orderBy(asc(issueRecoveryActions.id))
+        .limit(ACTIVE_RECOVERY_ACTION_PAGE_SIZE);
+      if (rows.length === 0) break;
+      actionCursor = rows[rows.length - 1]!.action.id;
+      for (const { action, issue } of rows) {
       // Only the board's stop confirmation, or the resource's own release, settles this request:
       // the reserved resource stays reserved however the task ends.
       if (action.cause === OWNER_UNPROVABLE_CAUSE) {
@@ -3908,6 +3934,8 @@ export function recoveryService(
       // Legacy takeover actions remain readable and resolvable, but recovery no
       // longer schedules another agent-owned wake for them.
       result.skipped += 1;
+    }
+    if (rows.length < ACTIVE_RECOVERY_ACTION_PAGE_SIZE) break;
     }
     // A child or blocker stalled on a board-owned action: tell whoever waits on it, once per stall.
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
@@ -4770,7 +4798,7 @@ export function recoveryService(
           updatedAt: new Date(),
         })
         .where(and(eq(heartbeatRuns.id, latestRun.id), eq(heartbeatRuns.companyId, issue.companyId)))
-        .returning({ resultJson: heartbeatRuns.resultJson, errorCode: heartbeatRuns.errorCode });
+        .returning({ resultJson: recoveryClassificationResultColumn, errorCode: heartbeatRuns.errorCode });
     });
 
     return updated ? { ...classifiedRun, ...updated } : classifiedRun;
@@ -5345,6 +5373,7 @@ export function recoveryService(
       }
       if (
         executionRecoverySource &&
+        executionRecoverySource.runtimeMode !== "native" &&
         executionRecoverySource.agentId === agentId &&
         ["failed", "timed_out", "interrupted", "cancelled"].includes(
           executionRecoverySource.status,

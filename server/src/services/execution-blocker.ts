@@ -25,6 +25,37 @@ import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-sel
 const blockerContextKeys = ["issueId", "taskId", "source", "connectionIntentResolution",
   "interactionKind", "interactionStatus", "mutation", "interactionId"] as const;
 const blockerProfileKeys = ["adapterDispatch", "nativeExecutionInput", "nativeWorkspaceSync", "remoteWorkspace", "legacyWorkspaceRecoveryMigration", "finalizedWorkspaceRecoveryMigration"] as const;
+const blockerResultKeys = [
+  "cancellation", "executionRecovery", "workspaceRestoreFailure", "workspaceRestoreRecovery",
+  "stopReason", "timeoutFired", "timeoutSource", "timeoutConfigured", "effectiveTimeoutSec",
+  "systemRecoveryAdoption", "failureCause", "startupCancellation", "startupPreparationSettledAt",
+  "preDispatchResponseWait", "remoteWorkspaceRestore", "acpToolInventoryComplete",
+  "acpPendingToolCount", "externalWorkspaceInspection",
+] as const;
+const blockerResultColumn = sql<Record<string, unknown> | null>`case
+  when ${heartbeatRuns.resultJson} is null then null
+  when jsonb_typeof(${heartbeatRuns.resultJson}) <> 'object' then '{}'::jsonb
+  else (
+    select coalesce(jsonb_object_agg(field.key, case field.key
+      when 'cancellation' then case
+        when jsonb_typeof(field.value) = 'object' and jsonb_typeof(field.value->'reason') = 'string'
+          then jsonb_set(field.value, '{reason}', to_jsonb(left(field.value->>'reason', 512)))
+        else field.value end
+      when 'externalWorkspaceInspection' then case
+        when field.value is not null and field.value not in ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb)
+          then 'true'::jsonb
+        else 'false'::jsonb end
+      else field.value end), '{}'::jsonb)
+    from jsonb_each(${heartbeatRuns.resultJson}) as field(key, value)
+    where field.key in (${sql.join(blockerResultKeys.map(key => sql`${key}`), sql`, `)})
+  ) || case
+    when exists (
+      select 1 from jsonb_object_keys(${heartbeatRuns.resultJson}) as extra(key)
+      where extra.key not in (${sql.join(blockerResultKeys.map(key => sql`${key}`), sql`, `)})
+    ) then '{"__unprojectedKeyPresent": true}'::jsonb
+    else '{}'::jsonb
+  end
+end`;
 const blockerContextColumn = sql<Record<string, unknown> | null>`case
   when ${heartbeatRuns.contextSnapshot} is null then null else (
     select coalesce(jsonb_object_agg(field.key, field.value), '{}'::jsonb)
@@ -68,7 +99,7 @@ const blockerRunFields = {
   controllerBootId: heartbeatRuns.controllerBootId,
   controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
   executionStage: heartbeatRuns.executionStage,
-  resultJson: heartbeatRuns.resultJson,
+  resultJson: blockerResultColumn,
   contextSnapshot: blockerContextColumn,
   runnerProfileJson: blockerProfileColumn,
 };
