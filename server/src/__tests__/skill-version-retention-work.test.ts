@@ -101,3 +101,35 @@ it("continues a successful page when another company's grace deadline expires du
     expect(onError).not.toHaveBeenCalled();
   } finally { release.resolve(); }
 });
+
+it("defers initial company discovery by bootDelayMs while settling ready immediately", async () => {
+  home = mkdtempSync(path.join(tmpdir(), "retention-boot-delay-"));
+  vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "retention-boot-delay");
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-10-29T12:00:00Z"));
+  const companyId = randomUUID();
+  const listCompanies = vi.fn(async () => [{ id: companyId }]);
+  const prune = vi.fn(async () => ({
+    checked: 0, removed: 0, failed: 0, skipped: {},
+    truncated: false, interrupted: false, nextRunAt: null, cursor: null,
+  }));
+  const service = { graceMs: 60_000, dryRun: false, listCompanies, pruneCompany: prune, dispose: async () => {} } as unknown as ReturnType<typeof skillVersionRetentionService>;
+  const onError = vi.fn();
+  const owner = installDatabaseWorkSignals({ execute: vi.fn(async () => []), transaction: vi.fn(async () => undefined) });
+  coordinator = createDeliveryWorkCoordinator({ owner, canRun: () => true, onError });
+  worker = registerSkillVersionRetentionWork(coordinator, service, () => true, { bootDelayMs: 90_000 });
+  await worker.ready;
+  expect(listCompanies).not.toHaveBeenCalled();
+  expect(prune).not.toHaveBeenCalled();
+  expect(coordinator.nextWakeAt()).toBe(Date.now() + 90_000);
+
+  await vi.advanceTimersByTimeAsync(89_999);
+  expect(listCompanies).not.toHaveBeenCalled();
+
+  await vi.advanceTimersByTimeAsync(1);
+  expect(listCompanies).toHaveBeenCalledOnce();
+  expect(prune).toHaveBeenCalledOnce();
+  expect(coordinator.nextWakeAt()).toBeNull();
+  expect(onError).not.toHaveBeenCalled();
+});

@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
-import { recoveryRunResultColumn } from "./run-result-read.js";
+import { recoveryClassificationResultColumn, recoveryRunResultColumn } from "./run-result-read.js";
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure, recoveryService } from "./service.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -103,5 +103,35 @@ describe.skipIf(!support.supported)("recovery result PostgreSQL projection", () 
     const expected = result && typeof result === "object" && !Array.isArray(result) ? result : result === null ? null : {};
     expect(selected.resultJson).toEqual(expected);
     expect(classifyContinuationFailure({ ...run, resultJson: selected.resultJson })).toEqual(classifyContinuationFailure(run));
+  });
+
+  it("bounds oversized stdout and stderr in recoveryClassificationResultColumn while preserving head/tail classification signals", async () => {
+    const now = new Date("2020-01-01T00:00:00Z");
+    const middle = randomBytes(128 * 1024).toString("base64");
+    const result = {
+      providerSpecificField: { nestedResponse: "context" },
+      stdout: `start line\n${middle}\nYou've hit your usage limit. Try again after 2099-01-01T00:00:00Z`,
+      stderr: `missing api key\n${middle}\ntail line`,
+    };
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "failed",
+      errorCode: "adapter_failed",
+      resultJson: result,
+    }).returning();
+    const [selected] = await db
+      .select({ resultJson: recoveryClassificationResultColumn })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, run.id));
+    expect(Buffer.byteLength(JSON.stringify(selected.resultJson))).toBeLessThan(40 * 1024);
+    expect(selected.resultJson?.providerSpecificField).toEqual(result.providerSpecificField);
+    expect(String(selected.resultJson?.stdout)).toContain("Try again after 2099-01-01T00:00:00Z");
+    expect(String(selected.resultJson?.stderr)).toContain("missing api key");
+    expect(classifyAdapterFailureForRecovery({ ...run, resultJson: selected.resultJson }, now))
+      .toEqual(classifyAdapterFailureForRecovery(run, now));
+    // Stored row must remain untouched
+    const [stored] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(stored.resultJson).toEqual(result);
   });
 });

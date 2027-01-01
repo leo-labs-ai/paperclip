@@ -2,7 +2,11 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { continueFreshInTransaction, type FreshContinuationResult } from "../fresh-continuation-fallback.js";
-import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import {
+  canContinueRecoveryRunAutomatically,
+  continuationRunContextColumn,
+  continuationRunProviderProfileColumn,
+} from "../continuation-cause.js";
 import { continuationActivityMessage, type AssignedWorkFacts, type ViolationReason } from "./assigned-work-invariant.js";
 
 type SweepTask = { companyId: string; issueId: string; latestRun: AssignedWorkFacts["latestRun"] };
@@ -40,7 +44,7 @@ export async function continueSweepTaskFromSavedWork(db: Db, task: SweepTask, at
   }
   const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
     retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-    contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    contextSnapshot: continuationRunContextColumn, runnerProfileJson: continuationRunProviderProfileColumn }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, source.id)));
   if (!run || !canContinueRecoveryRunAutomatically(run)) return null;
   return continueAndSettleClaim(db, task, source.id, at, claim)

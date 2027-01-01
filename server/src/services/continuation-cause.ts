@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import type { heartbeatRuns } from "@paperclipai/db";
+import { heartbeatRuns } from "@paperclipai/db";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -140,3 +140,42 @@ export function continuesAutomaticallySql(alias: string): SQL {
       and ${column("result_json")}#>>'{executionRecovery,kind}' = 'bootstrap'
       and ${column("result_json")}#>>'{executionRecovery,providerWorkStarted}' = 'false')))`;
 }
+
+const truthyJsonb = (expr: SQL) =>
+  sql`case when ${expr} is not null and ${expr} not in ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb) then 'true'::jsonb else null end`;
+
+/**
+ * Narrow context_snapshot projection containing only the fields read by
+ * `isRecoveryRun`, avoiding transfer of prompt/message blobs.
+ */
+export const continuationRunContextColumn = sql<Record<string, unknown> | null>`case
+  when ${heartbeatRuns.contextSnapshot} is null then null
+  when jsonb_typeof(${heartbeatRuns.contextSnapshot}) <> 'object' then '{}'::jsonb
+  else jsonb_strip_nulls(jsonb_build_object(
+    'explicitUserContinuation', ${truthyJsonb(sql`${heartbeatRuns.contextSnapshot}->'explicitUserContinuation'`)},
+    'wakeReason', case
+      when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'wakeReason') = 'string'
+        then to_jsonb(left(${heartbeatRuns.contextSnapshot}->>'wakeReason', 128))
+      else null end,
+    'previousRunId', ${truthyJsonb(sql`${heartbeatRuns.contextSnapshot}->'previousRunId'`)},
+    'retryReason', ${truthyJsonb(sql`${heartbeatRuns.contextSnapshot}->'retryReason'`)},
+    'freshContinuationIsolation', ${truthyJsonb(sql`${heartbeatRuns.contextSnapshot}->'freshContinuationIsolation'`)}
+  ))
+end`;
+
+/**
+ * Narrow runner_profile_json projection containing only
+ * `nativeExecutionInput.provider.kind` read by `continuationCauseIsSystemOwned`.
+ */
+export const continuationRunProviderProfileColumn = sql<Record<string, unknown> | null>`case
+  when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'
+    and ${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}' is not null
+  then jsonb_build_object(
+    'nativeExecutionInput', jsonb_build_object(
+      'provider', jsonb_build_object(
+        'kind', left(${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}', 64)
+      )
+    )
+  )
+  else null
+end`;

@@ -49,6 +49,10 @@ const unusedReconciliationContextKeys = [
 
 export const legacyReconciliationRunFields = {
   ...getTableColumns(heartbeatRuns),
+  resultJson: sql<Run["resultJson"]>`case
+    when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
+      then ${heartbeatRuns.resultJson} - ARRAY['stdout', 'stderr']::text[]
+    else ${heartbeatRuns.resultJson} end`,
   contextSnapshot: sql<Run["contextSnapshot"]>`case
     when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
       then ${heartbeatRuns.contextSnapshot} - ARRAY[${sql.join(unusedReconciliationContextKeys.map(key => sql`${key}`), sql`, `)}]::text[]

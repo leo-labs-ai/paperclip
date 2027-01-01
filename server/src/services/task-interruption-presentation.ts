@@ -84,7 +84,7 @@ type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | nu
   queuedComment?: boolean };
 type ProjectionState = {
   run?: ProjectionRun;
-  action?: typeof issueRecoveryActions.$inferSelect;
+  action?: Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">;
   wait?: ProjectionWait;
   retryWait?: ProjectionWait;
   /** The pending queued message this run was interrupted for, if any. */
@@ -648,7 +648,14 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
       sql`${agentWakeupRequests.payload}#>>'{queuedCommentInterrupt,actorId}' is not null`)) : [];
   const interruptWaitById = new Map(interruptWaits.map(wait => [wait.id, wait]));
   const runIds = runs.map(run => run.id);
-  const actions = runIds.length ? await db.selectDistinctOn([issueRecoveryActions.sourceIssueId]).from(issueRecoveryActions).where(and(
+  const actions = runIds.length ? await db.selectDistinctOn([issueRecoveryActions.sourceIssueId], {
+    sourceIssueId: issueRecoveryActions.sourceIssueId,
+    updatedAt: issueRecoveryActions.updatedAt,
+    evidence: sql<Record<string, unknown>>`jsonb_build_object(
+      'systemRecovery', ${issueRecoveryActions.evidence}->'systemRecovery',
+      'systemRecoveryActiveAt', ${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'
+    )`,
+  }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
     inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, runIds),
     sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,

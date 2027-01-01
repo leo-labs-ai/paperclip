@@ -917,4 +917,63 @@ describeEmbeddedPostgres("skill version snapshot retention", () => {
     expect(rename).toHaveBeenCalledTimes(5);
   });
 
+  it("avoids loading full agent adapterConfig blobs and fails fast across paged unsettled runs", async () => {
+    const { createFullDatabaseResponseCapture, installDatabaseResponseCapture } = await import("./helpers/full-database-response-capture.js");
+    const { randomBytes } = await import("node:crypto");
+    const companyId = await createCompany();
+    const { skillId, versionIds } = await createSkill(companyId, 2);
+    await writeSnapshot(companyId, skillId, versionIds[0]!);
+    const bulk = randomBytes(128 * 1024).toString("base64");
+    const [agent] = await db.insert(agents).values({
+      companyId,
+      name: "Heavy config agent",
+      adapterType: "codex_local",
+      adapterConfig: { promptTemplate: bulk, paperclipSkillSync: { desiredSkills: [] } },
+    }).returning();
+
+    // Insert 40 unsettled native runs with large legacy nativeExecutionInput blobs (> 25-row page size)
+    const runValues = Array.from({ length: 40 }, () => ({
+      companyId,
+      agentId: agent!.id,
+      invocationSource: "on_demand" as const,
+      status: "failed" as const,
+      runtimeMode: "native" as const,
+      finishedAt: null,
+      contextSnapshot: {},
+      runnerProfileJson: {
+        nativeExecutionInput: {
+          schema: "paperclip.native-execution-input.v1",
+          prompt: bulk,
+        },
+      },
+    }));
+    await db.insert(heartbeatRuns).values(runValues);
+
+    const events: Array<Record<string, unknown>> = [];
+    const now = Date.now();
+    const capture = createFullDatabaseResponseCapture(
+      { start: now - 100, end: now + 59_000 },
+      (event) => events.push(event),
+    );
+    installDatabaseResponseCapture(db, { agents, heartbeatRuns }, capture);
+    try {
+      const retention = skillVersionRetentionService(db, { dryRun: true });
+      const result = await retention.pruneCompany(companyId, { dryRun: true, maxEntries: 50 });
+      expect(result.skipped.unknown_run_pins).toBe(1);
+    } finally {
+      capture.flush();
+    }
+    const agentEntries = events.filter(
+      (e) => e.event === "paperclip.test_db_response_capture.entry.v1" && e.table === "agents",
+    );
+    const agentBytes = agentEntries.reduce((sum, e) => sum + Number(e.responseValueBytes ?? 0), 0);
+    expect(agentBytes).toBeLessThan(4096);
+    const runEntries = events.filter(
+      (e) => e.event === "paperclip.test_db_response_capture.entry.v1" && e.table === "heartbeat_runs",
+    );
+    const runRows = runEntries.reduce((sum, e) => sum + Number(e.rows ?? 0), 0);
+    // Must stop on the first page (<= 25 rows) instead of loading all 40 unsettled runs
+    expect(runRows).toBeLessThanOrEqual(25);
+  });
+
 });

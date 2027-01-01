@@ -171,4 +171,39 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     const f = await fixture({ contextSnapshot: context as Record<string, unknown> | null });
     expect(await compare(f)).toMatchObject({ canRetry: true });
   });
+
+  it("drops large resultJson stdout and stderr while preserving cancellation, inspection, and unknown-key semantics", async () => {
+    const bulk = randomBytes(128 * 1024).toString("base64");
+    const longReason = `Cancelled because ${"x".repeat(2048)}`;
+    const f = await fixture({
+      status: "cancelled",
+      errorCode: "operator_interrupted",
+      resultJson: {
+        stdout: bulk,
+        stderr: bulk,
+        summary: bulk,
+        cancellation: {
+          source: "operator",
+          expected: true,
+          initiator: { type: "user", id: "board-user" },
+          reason: longReason,
+          recordedAt: "2020-01-01T00:01:00Z",
+        },
+        externalWorkspaceInspection: { details: bulk },
+      },
+    });
+    const blocker = await compare(f);
+    expect(blocker).toMatchObject({
+      runId: f.run.id,
+      canRetry: false,
+      runError: longReason.slice(0, 512),
+      nextAction: "Verify the Grok connection, then send a new message to continue. The stopped work will not be replayed.",
+    });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)))[0]).toEqual(f.run);
+  });
+
+  it.each([null, [], "scalar", 42].map(resultJson => ({ resultJson })))("preserves decisions for malformed resultJson $resultJson", async ({ resultJson }) => {
+    const f = await fixture({ resultJson: resultJson as Record<string, unknown> | null });
+    expect(await compare(f)).toMatchObject({ canRetry: true });
+  });
 });
