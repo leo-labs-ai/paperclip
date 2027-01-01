@@ -8,6 +8,8 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { ownerDispositionHandBackWakeContext } from "../services/recovery/disposition-repair.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 
 describe("legacy continuation persisted authority", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -170,6 +172,29 @@ describe("legacy continuation persisted authority", () => {
     expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 2 });
     await f.createRecovery().reconcileLegacyContinuation(second.id);
     expect(await f.runs()).toHaveLength(3);
+  });
+  it("ends at the board when an agent keeps handing its own repair back", async () => {
+    const f = await fixture();
+    // Matches the wake that the recovery resolution route sends after a hand-back.
+    const handBack = async () => {
+      const action = (await f.actions()).find(a => a.status === "active")!;
+      const context = { issueId: f.issueId, wakeReason: "issue_recovery_action_restored", ...ownerDispositionHandBackWakeContext(action) };
+      await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId, actionId: action.id, status: "resolved", outcome: "handed_back" });
+      const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", status: "succeeded", runtimeMode: "legacy", contextSnapshot: context }).returning();
+      return next!;
+    };
+    const openRepair = async () => (await f.runs()).find(r => r.status === "queued" || r.status === "scheduled_retry")!;
+
+    expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("queued");
+    await f.finish(await openRepair());
+    const second = await handBack();
+    expect(await f.createRecovery().reconcileLegacyContinuation(second.id)).toBe("queued");
+    expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "agent", attemptCount: 2 });
+    await f.finish(await openRepair());
+    const third = await handBack();
+    expect(await f.createRecovery().reconcileLegacyContinuation(third.id)).toBe("escalated");
+    expect(await openRepair()).toBeUndefined();
+    expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 2, wakePolicy: { type: "board_escalation" } });
   });
   it.each(["silent", "comments", "tool-calls"])("ACCT-02 full recovery sweep cannot replenish an exhausted episode with %s", async noise => {
     const f = await fixture();
