@@ -6,7 +6,7 @@
 
 **Related:** [#6 — audit shared PVC state before true multi-replica HA](https://github.com/valkyriweb/paperclip/issues/6); [#57 — migration 0130 exceeds startup probe](https://github.com/valkyriweb/paperclip/issues/57)
 
-**Executor package:** [`plans/README.md`](../../plans/README.md)
+**Executor package:** [`doc/plans/2026-07-12-active-active-executor-plans.md`](2026-07-12-active-active-executor-plans.md)
 
 ## Decision
 
@@ -98,15 +98,15 @@ Rules:
 
 | Slice | Deliverable | Depends on |
 |---|---|---|
-| [001](../../plans/001-external-postgresql-advisory-locked-migrations.md) | external PostgreSQL production contract and advisory-locked migrations | none |
-| [002](../../plans/002-shared-object-storage-adapters.md) | shared object adapters for assets, run logs, and backups | 001 |
-| [003](../../plans/003-fenced-durable-heartbeat-run-ownership.md) | fenced durable heartbeat ownership | 001 |
-| [004](../../plans/004-atomic-plugin-job-claims.md) | atomic plugin-job claims | 001, 003 claim conventions |
-| [005](../../plans/005-durable-event-outbox-fanout.md) | transactional outbox and shared fanout | 001 |
-| [006](../../plans/006-remote-shared-workspace-execution-adapters.md) | remote/shared workspace and execution adapters | 001–003, 005 |
-| [007](../../plans/007-leader-controlled-backups-recovery.md) | leader-controlled backups/recovery | 001, 002, 003 |
-| [008](../../plans/008-terminal-session-routing-broker.md) | terminal/session routing or broker | 003, 005, 006 |
-| [009](../../plans/009-multi-replica-canary-rollout.md) | canary, failure drills, and rollout | 001–008 |
+| [001](2026-07-12-active-active-001-external-postgresql-advisory-locked-migrations.md) | external PostgreSQL production contract and advisory-locked migrations | none |
+| [002](2026-07-12-active-active-002-shared-object-storage-adapters.md) | shared object adapters for assets, run logs, and backups | 001 |
+| [003](2026-07-12-active-active-003-fenced-durable-heartbeat-run-ownership.md) | fenced durable heartbeat ownership | 001 |
+| [004](2026-07-12-active-active-004-atomic-plugin-job-claims.md) | atomic plugin-job claims | 001, 003 claim conventions |
+| [005](2026-07-12-active-active-005-durable-event-outbox-fanout.md) | transactional outbox and shared fanout | 001 |
+| [006](2026-07-12-active-active-006-remote-shared-workspace-execution-adapters.md) | remote/shared workspace and execution adapters | 001–003, 005 |
+| [007](2026-07-12-active-active-007-leader-controlled-backups-recovery.md) | leader-controlled backups/recovery | 001, 002, 003 |
+| [008](2026-07-12-active-active-008-terminal-session-routing-broker.md) | terminal/session routing or broker | 003, 005, 006 |
+| [009](2026-07-12-active-active-009-multi-replica-canary-rollout.md) | canary, failure drills, and rollout | 001–008 |
 
 ## Global guardrails
 
