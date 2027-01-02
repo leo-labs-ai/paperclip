@@ -2,21 +2,21 @@
 
 **Program issue:** [#6](https://github.com/valkyriweb/paperclip/issues/6) · **Migration/probe issue:** [#57](https://github.com/valkyriweb/paperclip/issues/57) · **Baseline:** `9cb229ec9` · **Planned at:** 2026-07-12
 
-This package executes the architecture in [`doc/plans/2026-07-12-paperclip-active-active-reforge.md`](../doc/plans/2026-07-12-paperclip-active-active-reforge.md). PostgreSQL is the coordination authority; shared object storage holds durable blobs; an executor owns work only through a durable lease and fencing token. **Never enable HA by only setting `replicas=2`.**
+This package executes the architecture in [`doc/plans/2026-07-12-paperclip-active-active-reforge.md`](2026-07-12-paperclip-active-active-reforge.md). PostgreSQL is the coordination authority; shared object storage holds durable blobs; an executor owns work only through a durable lease and fencing token. **Never enable HA by only setting `replicas=2`.**
 
 ## Execution and status
 
 | Status | Plan | Priority | Effort | Dependency / gate | Issue | Notes |
 |---|---|---:|---:|---|---|---|
-| TODO | [001](001-external-postgresql-advisory-locked-migrations.md) | P0 | L | none; establishes external DB/migration gate | [#57](https://github.com/valkyriweb/paperclip/issues/57) | Complete before any multi-replica process starts. |
-| TODO | [002](002-shared-object-storage-adapters.md) | P0 | L | 001 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Required before HA logs or backups. |
-| TODO | [003](003-fenced-durable-heartbeat-run-ownership.md) | P0 | XL | 001 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Defines claim/fence conventions used later. |
-| TODO | [004](004-atomic-plugin-job-claims.md) | P0 | L | 001, 003 conventions | [#6](https://github.com/valkyriweb/paperclip/issues/6) | May start only after 003 contract review. |
-| TODO | [005](005-durable-event-outbox-fanout.md) | P0 | L | 001 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Needed before cross-replica live-event claims. |
-| TODO | [006](006-remote-shared-workspace-execution-adapters.md) | P1 | XL | 001–003, 005 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Do not adopt host-bound worktrees. |
-| TODO | [007](007-leader-controlled-backups-recovery.md) | P0 | L | 001–003 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Also requires 002 before enabling backups. |
-| TODO | [008](008-terminal-session-routing-broker.md) | P1 | XL | 003, 005, 006 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Keep a single gateway until its design is proven. |
-| TODO | [009](009-multi-replica-canary-rollout.md) | P0 | L | 001–008 accepted | [#6](https://github.com/valkyriweb/paperclip/issues/6), [#57](https://github.com/valkyriweb/paperclip/issues/57) | The only plan that permits canary enablement. |
+| TODO | [001](2026-07-12-active-active-001-external-postgresql-advisory-locked-migrations.md) | P0 | L | none; establishes external DB/migration gate | [#57](https://github.com/valkyriweb/paperclip/issues/57) | Complete before any multi-replica process starts. |
+| TODO | [002](2026-07-12-active-active-002-shared-object-storage-adapters.md) | P0 | L | 001 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Required before HA logs or backups. |
+| TODO | [003](2026-07-12-active-active-003-fenced-durable-heartbeat-run-ownership.md) | P0 | XL | 001 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Defines claim/fence conventions used later. |
+| TODO | [004](2026-07-12-active-active-004-atomic-plugin-job-claims.md) | P0 | L | 001, 003 conventions | [#6](https://github.com/valkyriweb/paperclip/issues/6) | May start only after 003 contract review. |
+| TODO | [005](2026-07-12-active-active-005-durable-event-outbox-fanout.md) | P0 | L | 001 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Needed before cross-replica live-event claims. |
+| TODO | [006](2026-07-12-active-active-006-remote-shared-workspace-execution-adapters.md) | P1 | XL | 001–003, 005 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Do not adopt host-bound worktrees. |
+| TODO | [007](2026-07-12-active-active-007-leader-controlled-backups-recovery.md) | P0 | L | 001–003 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Also requires 002 before enabling backups. |
+| TODO | [008](2026-07-12-active-active-008-terminal-session-routing-broker.md) | P1 | XL | 003, 005, 006 | [#6](https://github.com/valkyriweb/paperclip/issues/6) | Keep a single gateway until its design is proven. |
+| TODO | [009](2026-07-12-active-active-009-multi-replica-canary-rollout.md) | P0 | L | 001–008 accepted | [#6](https://github.com/valkyriweb/paperclip/issues/6), [#57](https://github.com/valkyriweb/paperclip/issues/57) | The only plan that permits canary enablement. |
 
 Execute in numeric order unless the dependency column explicitly permits parallel discovery. A TODO is not ready to start until its dependency gate has passed and its drift check is current.
 

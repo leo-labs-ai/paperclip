@@ -68,7 +68,7 @@ Pass the token through start, renew, cancel, log, status, issue-lock, and finali
 
 Make expired leases drive adapter-specific idempotency/cancel/status reconciliation and partition/claim scans. Expose holder/lease/fence metrics and recovery audit records.
 
-**Verify:** `pnpm test:run-run-runtime-status`
+**Verify:** `pnpm test:run`
 **Expected outcome:** crash between invoke/finalize is recoverable without duplicate spawn; locality-bound loss is visible.
 
 ## Test plan

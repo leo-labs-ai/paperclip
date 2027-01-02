@@ -30,7 +30,7 @@ Current startup runs heartbeat/recovery/backup/archive loops per process; local 
 - `deploy/active-active/**` **(create canary manifests/config)**
 - `scripts/active-active-canary.mjs` **(create)**, `scripts/active-active-chaos.mjs` **(create)**
 - `doc/operations/active-active-canary.md` **(create)**, `doc/operations/active-active-rollback.md` **(create)**
-- `plans/README.md`
+- `doc/plans/2026-07-12-active-active-executor-plans.md`
 
 ## Out of scope
 
